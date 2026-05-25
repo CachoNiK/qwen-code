@@ -474,24 +474,62 @@ export class BridgeClient implements Client {
   private readonly inFlightRestoreIds = new Set<string>();
 
   /**
-   * PR 14b: handle child→bridge ACP `extNotification` calls. Only one
-   * method is recognized today — `qwen/notify/session/mcp-budget-event`
-   * — translating the McpClientManager's budget-event payload into a
-   * session-scoped SSE frame. Unknown methods, unknown event kinds,
-   * and missing sessionIds are dropped silently for forward-compat
-   * (a future child can add new notification methods without breaking
-   * this handler; an older daemon can ignore them cleanly).
+   * Handle child→bridge ACP `extNotification` calls. Two methods are
+   * recognized today:
    *
-   * Codex review fix #1: when the sessionId IS present but the
-   * `byId`-resolvable entry is not yet registered (the child fired
-   * the event during its own `newSession` handler, before
-   * `connection.newSession` returned to `doSpawn`), buffer the frame
-   * and replay it on `drainEarlyEvents`.
+   *   - `qwen/notify/session/mcp-budget-event` (PR 14b): translates the
+   *     McpClientManager's budget-event payload into a session-scoped
+   *     SSE frame. Buffered as an early event when the session entry
+   *     hasn't registered yet (the child fired during its own
+   *     `newSession` handler before `connection.newSession` returned).
+   *
+   *   - `qwen/notify/session/prompt-suggestion`: daemon assist push —
+   *     a server-side follow-up suggestion the ACP child generated
+   *     after the last end_turn. Published as a `followup_suggestion`
+   *     SSE frame. NOT early-event-buffered because this notification
+   *     only fires *after* a prompt completes, never inside
+   *     `newSession`; a missing entry means the session has already
+   *     closed, in which case we drop the suggestion silently
+   *     (best-effort UX).
+   *
+   * Unknown methods, unknown event kinds, and missing sessionIds are
+   * dropped silently for forward-compat (a future child can add new
+   * notification methods without breaking this handler; an older
+   * daemon can ignore them cleanly).
    */
   async extNotification(
     method: string,
     params: Record<string, unknown>,
   ): Promise<void> {
+    if (method === 'qwen/notify/session/prompt-suggestion') {
+      const sessionId = params['sessionId'];
+      const suggestion = params['suggestion'];
+      const promptId = params['promptId'];
+      // Empty suggestions are protocol garbage — the daemon filters
+      // rejected suggestions server-side and only emits when accepted.
+      // Reject malformed payloads silently here; the SDK reducer's
+      // `unrecognizedKnownEventCount` provides the diagnostic signal
+      // for cases where this slips through (it cannot today, but the
+      // invariant keeps the wire shape contract explicit).
+      if (
+        typeof sessionId !== 'string' ||
+        typeof suggestion !== 'string' ||
+        suggestion.length === 0 ||
+        typeof promptId !== 'string'
+      ) {
+        return;
+      }
+      const entry = this.resolveEntry(sessionId);
+      if (!entry) return;
+      entry.events.publish({
+        type: 'followup_suggestion',
+        data: { sessionId, suggestion, promptId },
+        ...(entry.activePromptOriginatorClientId
+          ? { originatorClientId: entry.activePromptOriginatorClientId }
+          : {}),
+      });
+      return;
+    }
     if (method !== 'qwen/notify/session/mcp-budget-event') return;
     const sessionId = params['sessionId'];
     if (typeof sessionId !== 'string') return;

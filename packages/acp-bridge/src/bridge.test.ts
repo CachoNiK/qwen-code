@@ -5921,6 +5921,158 @@ describe('createHttpAcpBridge', () => {
     });
   });
 
+  // Translates `qwen/notify/session/prompt-suggestion` into a session-
+  // scoped `followup_suggestion` SSE frame (daemon assist push).
+  describe('extNotification — followup_suggestion', () => {
+    it('publishes followup_suggestion when the child fires a prompt-suggestion notification', async () => {
+      let capturedConn: AgentSideConnection | undefined;
+      const factory: ChannelFactory = async () => {
+        const { clientStream, agentStream } = createInMemoryChannel();
+        const fakeAgent = new FakeAgent();
+        capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
+        return {
+          stream: clientStream,
+          exited: new Promise<
+            | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+            | undefined
+          >(() => {}),
+          kill: async () => {},
+          killSync: () => {},
+        };
+      };
+      const bridge = makeBridge({ channelFactory: factory });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const abort = new AbortController();
+      const iter = bridge.subscribeEvents(session.sessionId, {
+        signal: abort.signal,
+      });
+
+      void capturedConn!.extNotification(
+        'qwen/notify/session/prompt-suggestion',
+        {
+          v: 1,
+          sessionId: session.sessionId,
+          suggestion: 'Run the build?',
+          promptId: `${session.sessionId}########1`,
+        },
+      );
+
+      const collected: Array<{ id?: number; type: string; data: unknown }> = [];
+      for await (const e of iter) {
+        collected.push({ id: e.id, type: e.type, data: e.data });
+        if (collected.length === 1) break;
+      }
+      expect(collected[0]?.type).toBe('followup_suggestion');
+      expect(collected[0]?.data).toEqual({
+        sessionId: session.sessionId,
+        suggestion: 'Run the build?',
+        promptId: `${session.sessionId}########1`,
+      });
+      expect(collected[0]?.id).toBe(1);
+
+      abort.abort();
+      await bridge.shutdown();
+    });
+
+    it('drops malformed followup_suggestion payloads silently', async () => {
+      let capturedConn: AgentSideConnection | undefined;
+      const factory: ChannelFactory = async () => {
+        const { clientStream, agentStream } = createInMemoryChannel();
+        const fakeAgent = new FakeAgent();
+        capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
+        return {
+          stream: clientStream,
+          exited: new Promise<
+            | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+            | undefined
+          >(() => {}),
+          kill: async () => {},
+          killSync: () => {},
+        };
+      };
+      const bridge = makeBridge({ channelFactory: factory });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      const abort = new AbortController();
+      const iter = bridge.subscribeEvents(session.sessionId, {
+        signal: abort.signal,
+      });
+
+      // Missing sessionId / missing suggestion / empty suggestion /
+      // missing promptId — all dropped silently. Wire never carries
+      // rejected suggestions.
+      void capturedConn!.extNotification(
+        'qwen/notify/session/prompt-suggestion',
+        { v: 1, suggestion: 'x', promptId: 'p' },
+      );
+      void capturedConn!.extNotification(
+        'qwen/notify/session/prompt-suggestion',
+        { v: 1, sessionId: session.sessionId, promptId: 'p' },
+      );
+      void capturedConn!.extNotification(
+        'qwen/notify/session/prompt-suggestion',
+        { v: 1, sessionId: session.sessionId, suggestion: '', promptId: 'p' },
+      );
+      void capturedConn!.extNotification(
+        'qwen/notify/session/prompt-suggestion',
+        { v: 1, sessionId: session.sessionId, suggestion: 'x' },
+      );
+
+      const collected: Array<{ type: string }> = [];
+      const drainPromise = (async () => {
+        for await (const e of iter) {
+          collected.push({ type: e.type });
+        }
+      })();
+      await new Promise((r) => setTimeout(r, 50));
+      abort.abort();
+      await drainPromise;
+
+      expect(collected.filter((e) => e.type === 'followup_suggestion')).toEqual(
+        [],
+      );
+
+      await bridge.shutdown();
+    });
+
+    it('drops prompt-suggestion when session has already closed (no early buffering)', async () => {
+      let capturedConn: AgentSideConnection | undefined;
+      const factory: ChannelFactory = async () => {
+        const { clientStream, agentStream } = createInMemoryChannel();
+        const fakeAgent = new FakeAgent();
+        capturedConn = new AgentSideConnection(() => fakeAgent, agentStream);
+        return {
+          stream: clientStream,
+          exited: new Promise<
+            | { exitCode: number | null; signalCode: NodeJS.Signals | null }
+            | undefined
+          >(() => {}),
+          kill: async () => {},
+          killSync: () => {},
+        };
+      };
+      const bridge = makeBridge({ channelFactory: factory });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const sessionId = session.sessionId;
+      await bridge.closeSession(sessionId);
+
+      // Fire AFTER close — entry is gone. Should drop silently
+      // (suggestions are best-effort UX, no early-event buffering).
+      // The notification must not throw.
+      await expect(
+        capturedConn!.extNotification('qwen/notify/session/prompt-suggestion', {
+          v: 1,
+          sessionId,
+          suggestion: 'should be dropped',
+          promptId: `${sessionId}########1`,
+        }),
+      ).resolves.toBeUndefined();
+
+      await bridge.shutdown();
+    });
+  });
+
   describe('maxSessions cap (chiga0 Rec 3)', () => {
     it('refuses NEW spawns past the cap with SessionLimitExceededError', async () => {
       let n = 0;
