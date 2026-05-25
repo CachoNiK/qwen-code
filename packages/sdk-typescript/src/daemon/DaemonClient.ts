@@ -91,6 +91,26 @@ export interface DaemonClientOptions {
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+/**
+ * #4282 fold-in 5 (Codex P2-3) + post-merge Codex review P2 (folded
+ * into F1 #4319). The daemon's `MCP_RESTART_TIMEOUT_MS` (5 minutes —
+ * see `bridge.ts`) is the upper bound on a single MCP rediscovery.
+ * The SDK previously matched that ceiling EXACTLY (300_000ms), which
+ * raced the daemon's own deadline: for restarts that finish or fail
+ * near 300s, the client `AbortSignal` could fire before the daemon
+ * serialized + transmitted the structured success/error response,
+ * yielding a client `TimeoutError` even though the daemon was still
+ * within its own budget.
+ *
+ * Adding 30s headroom over the server ceiling lets the daemon's
+ * response (typed McpServerRestartFailedError JSON envelope or
+ * success summary) reach the client even when the daemon's work
+ * runs right up to its budget. 330_000ms is a defensive ceiling on
+ * end-to-end "daemon finished + response in-flight + client
+ * decoded"; callers needing tighter caps pass their own `timeoutMs`
+ * to `restartMcpServer`.
+ */
+const MCP_RESTART_DEFAULT_TIMEOUT_MS = 330_000;
 const CLIENT_ID_HEADER = 'X-Qwen-Client-Id';
 
 /**
@@ -104,6 +124,48 @@ function stripTrailingSlashes(url: string): string {
   let end = url.length;
   while (end > 0 && url.charCodeAt(end - 1) === 0x2f /* '/' */) end--;
   return end === url.length ? url : url.slice(0, end);
+}
+
+/**
+ * PR 27 (#4175 v0.16-alpha): SDK env fallback for the daemon bearer
+ * token. Mirrors the daemon-side `--token` CLI fallback to
+ * `QWEN_SERVER_TOKEN` (the daemon's own token-resolution path in
+ * `runQwenServe` reads the same env var in the same shape) so a
+ * developer with `export QWEN_SERVER_TOKEN=...` in their shell never
+ * has to thread the value through every `DaemonClient` construction.
+ *
+ * Defensive on three axes:
+ *   1. **Browser-safe**: `globalThis.process` indirection. The SDK is
+ *      imported by `@qwen-code/webui` (#4328); a literal
+ *      `process.env[...]` would explode at module load on browser
+ *      bundles. Browser globals don't expose `process` so this returns
+ *      `undefined` cleanly there.
+ *   2. **Whitespace stripped**: matches the daemon-side trim behavior
+ *      documented in the `qwen-serve` user guide under the CLI flags
+ *      section — handy for `$(cat token.txt)` that produces a trailing
+ *      newline.
+ *   3. **Empty / whitespace-only treated as unset**: a stale
+ *      `export QWEN_SERVER_TOKEN=""` would otherwise let the
+ *      Authorization header through as `Bearer ` (no token), which
+ *      the daemon rejects but is confusing to debug. Returning
+ *      `undefined` here means the constructor's `?? readTokenFromEnv()`
+ *      fallback chain treats both "unset" and "set-but-empty"
+ *      identically — no header sent.
+ */
+function readTokenFromEnv(): string | undefined {
+  try {
+    const proc = (
+      globalThis as {
+        process?: { env?: Record<string, string | undefined> };
+      }
+    ).process;
+    const raw = proc?.env?.['QWEN_SERVER_TOKEN'];
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    return trimmed.length === 0 ? undefined : trimmed;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -209,7 +271,13 @@ export class DaemonClient {
 
   constructor(opts: DaemonClientOptions) {
     this.baseUrl = stripTrailingSlashes(opts.baseUrl);
-    this.token = opts.token;
+    // PR 27 (#4175 v0.16-alpha): when no explicit token is passed, fall
+    // back to QWEN_SERVER_TOKEN env var so clients with
+    // `export QWEN_SERVER_TOKEN=...` in their shell don't have to
+    // thread the value through every construction. Matches the
+    // daemon-side `--token` CLI fallback for symmetry. See
+    // `readTokenFromEnv` above for browser-safety + trim semantics.
+    this.token = opts.token ?? readTokenFromEnv();
     this._fetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
     // Coerce non-positive / non-finite to 0 (= disabled). Without this
     // a caller passing `-1` or `NaN` would slip past the
@@ -235,6 +303,7 @@ export class DaemonClient {
     url: string,
     init: RequestInit = {},
     consume?: (res: Response) => Promise<T>,
+    perCallTimeoutMs?: number,
   ): Promise<T> {
     // BRN1o: when `consume` is provided, the timer must remain
     // armed through the entire callback (body read + parse). The
@@ -246,7 +315,28 @@ export class DaemonClient {
     // composed abort signal still flows through to fetch's body
     // stream, so an in-progress `res.json()` rejects cleanly when
     // the timer fires.
-    if (!this.fetchTimeoutMs || !Number.isFinite(this.fetchTimeoutMs)) {
+    //
+    // #4282 fold-in 5 (Codex P2-3): `perCallTimeoutMs` lets a single
+    // call (e.g. `restartMcpServer`, where the daemon waits up to
+    // 300s for MCP rediscovery) override the client-wide default.
+    //
+    // #4297 fold-in 2 (copilot + wenshao C1): accept finite,
+    // non-negative values — including `0`, which the
+    // `restartMcpServer` JSDoc documents as "disable the timeout
+    // entirely". Zero falls through to the no-timeout branch below
+    // via the `!effectiveTimeoutMs` truthiness check. NaN / negative
+    // inputs still coerce back to the client-wide default so callers
+    // can pass a derived expression without defending the math at
+    // every site.
+    let effectiveTimeoutMs = this.fetchTimeoutMs;
+    if (
+      perCallTimeoutMs !== undefined &&
+      Number.isFinite(perCallTimeoutMs) &&
+      perCallTimeoutMs >= 0
+    ) {
+      effectiveTimeoutMs = perCallTimeoutMs;
+    }
+    if (!effectiveTimeoutMs || !Number.isFinite(effectiveTimeoutMs)) {
       const res = await this._fetch(url, init);
       if (consume) return consume(res);
       return res as unknown as T;
@@ -263,7 +353,7 @@ export class DaemonClient {
     const ctrl = new AbortController();
     const timer = setTimeout(() => {
       ctrl.abort(new DOMException('The operation timed out', 'TimeoutError'));
-    }, this.fetchTimeoutMs);
+    }, effectiveTimeoutMs);
     if (typeof timer === 'object' && timer && 'unref' in timer) {
       (timer as { unref: () => void }).unref();
     }
@@ -936,11 +1026,18 @@ export class DaemonClient {
    * Only hard errors (unknown server name, no live ACP channel)
    * surface as non-2xx.
    *
+   * #4282 fold-in 5 (Codex P2-3): the daemon-side restart waits up to
+   * 5 minutes for stdio MCP discovery; the SDK matches that budget by
+   * default so a slow but valid restart isn't aborted client-side
+   * while the daemon continues working. Callers can pass a custom
+   * `timeoutMs` when their threat model needs a tighter cap, or `0`
+   * to disable the timeout entirely.
+   *
    * Pre-flight `caps.features.workspace_mcp_restart` before calling.
    */
   async restartMcpServer(
     serverName: string,
-    opts?: { clientId?: string },
+    opts?: { clientId?: string; timeoutMs?: number },
   ): Promise<DaemonMcpRestartResult> {
     return await this.fetchWithTimeout(
       `${this.baseUrl}/workspace/mcp/${encodeURIComponent(serverName)}/restart`,
@@ -961,6 +1058,7 @@ export class DaemonClient {
         }
         return (await res.json()) as DaemonMcpRestartResult;
       },
+      opts?.timeoutMs ?? MCP_RESTART_DEFAULT_TIMEOUT_MS,
     );
   }
 
