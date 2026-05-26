@@ -49,11 +49,14 @@ export interface RunBudgetOptions {
 
 const SECOND = 1000;
 /**
- * Node clamps `setTimeout` delays >= 2^31 to 1 ms, which would fire the
- * timer almost immediately. Reject upstream so a user typing `--max-wall-time
- * 100d` gets a clear error instead of a confusing instant abort.
+ * Node clamps `setTimeout` / `setInterval` delays >= 2^31 to 1 ms (with a
+ * non-fatal `TimeoutOverflowWarning`), which would fire the timer almost
+ * immediately. Reject upstream so a user typing `--max-wall-time 100d` or
+ * `--prompt-deadline-ms 2592000000` gets a clear error instead of a
+ * confusing instant abort. Exported so any other timer-armed feature in
+ * the CLI can reuse the same cap (issue #4514 T2.9 wenshao review fold-in).
  */
-const MAX_TIMEOUT_MS = 2_147_483_647;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_WALL_TIME_SECONDS = Math.floor(MAX_TIMEOUT_MS / SECOND);
 /**
  * Wall-clock budgets below 1s are almost always a typo (someone meant `1m`

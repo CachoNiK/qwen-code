@@ -3491,7 +3491,11 @@ describe('runQwenServe', () => {
       await handle.close();
       handle = undefined;
     }
+    // Scrub any env vars individual tests may have set so leftover
+    // state can't leak into the next test in this worker.
     delete process.env['QWEN_SERVER_TOKEN'];
+    delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
+    delete process.env['QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS'];
   });
 
   it('refuses to bind 0.0.0.0 without a token', async () => {
@@ -3620,6 +3624,8 @@ describe('runQwenServe', () => {
     ).rejects.toThrow(/Exceeds maximum JS timer delay/);
   });
 
+  // Env-var scrub for these tests is handled by `afterEach` above —
+  // no `try/finally` per test needed.
   it.each([
     ['empty string', ''],
     ['whitespace only', '   '],
@@ -3630,57 +3636,42 @@ describe('runQwenServe', () => {
   ])(
     'rejects invalid QWEN_SERVE_PROMPT_DEADLINE_MS env var (%s) at boot (#4514 T2.9)',
     async (_label, value) => {
-      delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
       process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'] = value;
-      try {
-        await expect(
-          runQwenServe({
-            hostname: '127.0.0.1',
-            port: 0,
-            mode: 'http-bridge',
-          }),
-        ).rejects.toThrow(/QWEN_SERVE_PROMPT_DEADLINE_MS/);
-      } finally {
-        delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
-      }
-    },
-  );
-
-  it('rejects QWEN_SERVE_PROMPT_DEADLINE_MS that exceeds JS timer cap (#4514 T2.9)', async () => {
-    delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
-    process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'] = '2147483648';
-    try {
       await expect(
         runQwenServe({
           hostname: '127.0.0.1',
           port: 0,
           mode: 'http-bridge',
         }),
-      ).rejects.toThrow(/Exceeds maximum JS timer delay/);
-    } finally {
-      delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
-    }
+      ).rejects.toThrow(/QWEN_SERVE_PROMPT_DEADLINE_MS/);
+    },
+  );
+
+  it('rejects QWEN_SERVE_PROMPT_DEADLINE_MS that exceeds JS timer cap (#4514 T2.9)', async () => {
+    process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'] = '2147483648';
+    await expect(
+      runQwenServe({
+        hostname: '127.0.0.1',
+        port: 0,
+        mode: 'http-bridge',
+      }),
+    ).rejects.toThrow(/Exceeds maximum JS timer delay/);
   });
 
   it('accepts a valid QWEN_SERVE_PROMPT_DEADLINE_MS env var (#4514 T2.9 happy path)', async () => {
     // Pin the env-fallback shape end-to-end: env var → ServeOptions
     // field → /capabilities advertises the conditional tag. Closes
     // the "no tests at all" gap wenshao flagged on `parseDeadlineEnv`.
-    delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
     process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'] = '30000';
-    try {
-      handle = await runQwenServe({
-        hostname: '127.0.0.1',
-        port: 0,
-        mode: 'http-bridge',
-      });
-      const port = (handle.server.address() as { port: number }).port;
-      const res = await fetch(`http://127.0.0.1:${port}/capabilities`);
-      const caps = (await res.json()) as { features: string[] };
-      expect(caps.features).toContain('prompt_absolute_deadline');
-    } finally {
-      delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
-    }
+    handle = await runQwenServe({
+      hostname: '127.0.0.1',
+      port: 0,
+      mode: 'http-bridge',
+    });
+    const port = (handle.server.address() as { port: number }).port;
+    const res = await fetch(`http://127.0.0.1:${port}/capabilities`);
+    const caps = (await res.json()) as { features: string[] };
+    expect(caps.features).toContain('prompt_absolute_deadline');
   });
 
   // Round 6 (wenshao R5 line 216): replaced the R3 `process.env`
@@ -5598,21 +5589,14 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // honored abort and threw synchronously). The catch block must
       // still emit 504 via `sendDeadlineResponseIfFired` because
       // `signal.reason` carries the typed deadline error.
-      let resolveBridgeWhenAborted: ((err: Error) => void) | undefined;
       const bridge = fakeBridge({
         promptImpl: (_sid, _req, signal) =>
           new Promise((_resolve, reject) => {
-            const onAbort = () => {
-              // Throw AbortError WITHOUT propagating the typed reason,
-              // simulating an agent / bridge that obeys abort but
-              // surfaces a generic AbortError instead of our typed one.
-              const abortErr = new DOMException(
-                'aborted by signal',
-                'AbortError',
-              );
-              reject(abortErr);
-            };
-            resolveBridgeWhenAborted = (err) => reject(err);
+            // Throw AbortError WITHOUT propagating the typed reason,
+            // simulating an agent / bridge that obeys abort but
+            // surfaces a generic AbortError instead of our typed one.
+            const onAbort = () =>
+              reject(new DOMException('aborted by signal', 'AbortError'));
             if (signal?.aborted) onAbort();
             else signal?.addEventListener('abort', onAbort, { once: true });
           }),
@@ -5636,9 +5620,6 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
         errorKind: 'prompt_deadline_exceeded',
         deadlineMs: 50,
       });
-      // Defensively reference the rejecter so lint doesn't trim it; the
-      // closure isn't needed at runtime past the test.
-      expect(typeof resolveBridgeWhenAborted).toBe('function');
     });
 
     it('fires the server-side deadline and returns 504 with errorKind', async () => {

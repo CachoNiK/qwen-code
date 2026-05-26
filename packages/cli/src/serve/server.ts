@@ -202,10 +202,36 @@ export function resolvePromptDeadlineMs(
 }
 
 /**
+ * Issue #4514 T2.9. Single source of truth for the prompt-deadline 504
+ * response: log the operator-facing stderr breadcrumb (so a 504 spike
+ * at the load balancer can be grepped back to a session) and emit the
+ * typed JSON body. Both the deadline-rejection catch path and the
+ * `sendDeadlineResponseIfFired` defense-in-depth path go through this
+ * so the wire format and log line can't drift between the two.
+ */
+function emitPromptDeadline504(
+  res: import('express').Response,
+  err: PromptDeadlineExceededError,
+  sessionId: string,
+): void {
+  writeStderrLine(
+    `qwen serve: prompt deadline fired (session ${sessionId}) — ` +
+      `deadlineMs=${err.deadlineMs}`,
+  );
+  res.status(504).json({
+    error: err.message,
+    code: 'prompt_deadline_exceeded',
+    errorKind: 'prompt_deadline_exceeded',
+    deadlineMs: err.deadlineMs,
+  });
+}
+
+/**
  * Issue #4514 T2.9. Inspect an AbortController's `signal.reason` and,
  * when it's a `PromptDeadlineExceededError`, send the canonical 504
- * response. Returns `true` when the response was sent so callers can
- * short-circuit their normal success / error path.
+ * response (via `emitPromptDeadline504`). Returns `true` when the
+ * response was sent so callers can short-circuit their normal success
+ * / error path.
  *
  * The check runs on BOTH the success and the catch path of the prompt
  * handler: a well-behaved agent honoring abort returns
@@ -214,11 +240,6 @@ export function resolvePromptDeadlineMs(
  * `200 { stopReason: 'cancelled' }`. Guarding `!res.writableEnded`
  * keeps this safe to call twice (success then catch race) and from
  * call sites where the socket may already be closing.
- *
- * `sessionId` is logged on stderr so operators triaging a 504 spike at
- * the load balancer can grep `qwen serve: prompt deadline fired` and
- * find the affected session — symmetric with the SSE writer-idle
- * eviction log down in the events handler.
  */
 function sendDeadlineResponseIfFired(
   abort: AbortController,
@@ -229,16 +250,7 @@ function sendDeadlineResponseIfFired(
   const reason = abort.signal.reason;
   if (!(reason instanceof PromptDeadlineExceededError)) return false;
   if (res.writableEnded) return true;
-  writeStderrLine(
-    `qwen serve: prompt deadline fired (session ${sessionId}) — ` +
-      `deadlineMs=${reason.deadlineMs}`,
-  );
-  res.status(504).json({
-    error: reason.message,
-    code: 'prompt_deadline_exceeded',
-    errorKind: 'prompt_deadline_exceeded',
-    deadlineMs: reason.deadlineMs,
-  });
+  emitPromptDeadline504(res, reason, sessionId);
   return true;
 }
 
@@ -1338,16 +1350,7 @@ export function createServeApp(
       // This is the primary deadline-exceeded path now that the
       // route races the bridge against its own timer.
       if (err instanceof PromptDeadlineExceededError && !res.writableEnded) {
-        writeStderrLine(
-          `qwen serve: prompt deadline fired (session ${sessionId}) — ` +
-            `deadlineMs=${err.deadlineMs}`,
-        );
-        res.status(504).json({
-          error: err.message,
-          code: 'prompt_deadline_exceeded',
-          errorKind: 'prompt_deadline_exceeded',
-          deadlineMs: err.deadlineMs,
-        });
+        emitPromptDeadline504(res, err, sessionId);
         return;
       }
       // The HTTP client disconnecting fires the abort path above and

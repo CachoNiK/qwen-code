@@ -24,6 +24,7 @@ import {
   createWorkspaceFileSystemFactory,
   type WorkspaceFileSystemFactory,
 } from './fs/index.js';
+import { MAX_TIMEOUT_MS } from '../utils/runBudget.js';
 
 const QWEN_SERVER_TOKEN_ENV = 'QWEN_SERVER_TOKEN';
 const QWEN_SERVE_PROMPT_DEADLINE_MS_ENV = 'QWEN_SERVE_PROMPT_DEADLINE_MS';
@@ -31,24 +32,22 @@ const QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS_ENV =
   'QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS';
 const SHUTDOWN_FORCE_CLOSE_MS = 5_000;
 
-// Node's `setTimeout`/`setInterval` silently compress delays larger
-// than `2^31 - 1` ms (~24.8 days) to 1ms, emitting a non-fatal
-// `TimeoutOverflowWarning`. An operator passing `--prompt-deadline-ms
-// 2592000000` (30 days, expecting "effectively no cap") would otherwise
-// see every prompt 504 instantly with no clear error. Bound both
-// deadline options at the JS timer ceiling and reject loudly above it
-// — same fail-loud stance the lower-bound positive-integer check takes.
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
-
 function isPositiveIntegerMs(value: number): boolean {
   return Number.isFinite(value) && Number.isInteger(value) && value > 0;
 }
 
+// Reuses `MAX_TIMEOUT_MS` from `runBudget.ts` so all timer-armed CLI
+// features share the same Node `setTimeout`/`setInterval` cap and the
+// same fail-loud "exceeds cap" message voice — issue #4514 T2.9 wenshao
+// review fold-in. An operator passing `--prompt-deadline-ms 2592000000`
+// (30 days, expecting "effectively no cap") would otherwise silently
+// see every prompt 504 instantly because Node compresses out-of-range
+// delays to 1ms with only a non-fatal warning.
 function assertTimerDelayInRange(name: string, value: number): void {
-  if (value > MAX_TIMER_DELAY_MS) {
+  if (value > MAX_TIMEOUT_MS) {
     throw new TypeError(
       `Invalid ${name}: ${value}. Exceeds maximum JS timer delay of ` +
-        `${MAX_TIMER_DELAY_MS} ms (~24.8 days); Node would silently ` +
+        `${MAX_TIMEOUT_MS} ms (~24.8 days); Node would silently ` +
         `compress longer delays to 1ms.`,
     );
   }
