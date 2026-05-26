@@ -1247,16 +1247,15 @@ export function createServeApp(
     };
     res.once('close', onResClose);
     // T2.9: arm the server-side wallclock deadline (if configured).
-    // T2.9: arm the server-side wallclock deadline (if configured).
     // `resolvePromptDeadlineMs` returns `undefined` when the server
     // flag is unset / 0, preserving the legacy "client disconnect is
     // the only auto-cancel" behavior bit-for-bit. When a deadline IS
     // configured we Promise.race the bridge call against an explicit
     // rejecting timer — without the race, a non-cooperative agent
     // that ignores AbortSignal could keep the HTTP request open
-    // indefinitely (the FIXME at httpAcpBridge.ts:2689 was promised
-    // closed by T2.9 in the PR description; relying on the bridge
-    // alone wouldn't deliver). The race makes the 504 a hard
+    // indefinitely (the FIXME in `httpAcpBridge.ts` `sendPrompt` was
+    // promised closed by T2.9 in the PR description; relying on the
+    // bridge alone wouldn't deliver). The race makes the 504 a hard
     // guarantee independent of bridge cooperation; `abort.abort` is
     // still called as best-effort wind-down so the agent's FIFO slot
     // is freed if it does honor the signal.

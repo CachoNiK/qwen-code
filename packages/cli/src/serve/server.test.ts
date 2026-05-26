@@ -5531,8 +5531,7 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // bridge promise never settles, route still returns 504 within a
       // reasonable budget.
       const bridge = fakeBridge({
-         
-        promptImpl: (_sid, _req, _signal) => new Promise(() => {}),
+        promptImpl: () => new Promise(() => {}),
       });
       const app = createServeApp(
         { ...baseOpts, promptDeadlineMs: 50 },

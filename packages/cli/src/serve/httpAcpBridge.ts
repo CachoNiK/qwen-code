@@ -2686,15 +2686,18 @@ export function createHttpAcpBridge(opts: BridgeOptions): HttpAcpBridge {
         // queued prompt with an unbounded await. See
         // `getTransportClosedReject` for the single-listener invariant.
         //
-        // FIXME(stage-2): no absolute prompt deadline. A buggy agent
-        // that ignores `cancel()` while keeping the channel alive can
-        // hold this race open indefinitely — the abort path fires
-        // `cancel()` and resolves pending permissions, but the
-        // `promptPromise` itself only settles when the agent
-        // cooperates. Stage 2 should add a configurable per-prompt
-        // wall clock (e.g. `--prompt-deadline 30m`) into this race so
-        // a wedged agent can't slow-leak prompt promises. Tracked
-        // under #3803 follow-ups.
+        // Note: there is intentionally no absolute prompt deadline in
+        // this race. A buggy agent that ignores `cancel()` while
+        // keeping the channel alive would hold `promptPromise`
+        // forever; #4514 T2.9 added the route-level wall clock
+        // (`--prompt-deadline-ms` + `Promise.race` in `server.ts`'s
+        // prompt handler) so the HTTP request still 504s on
+        // schedule. The bridge call becomes an orphan with a
+        // tail-attached `.catch()` and is reclaimed when the session
+        // closes or the next prompt arrives — adding a bridge-level
+        // deadline here would also work, but would need its own
+        // error type + retry semantics, which the route layer
+        // already handles cleanly.
         const racedPromise = Promise.race([
           promptPromise,
           getTransportClosedReject(entry),
