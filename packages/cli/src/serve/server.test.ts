@@ -3552,6 +3552,137 @@ describe('runQwenServe', () => {
     ).rejects.toThrow(/enforce.*requires.*mcpClientBudget/);
   });
 
+  // Issue #4514 T2.9: same boot-validation contract as mcpClientBudget
+  // — embedded callers must hit the same fail-loud TypeError as the
+  // CLI handler, not a silent uncapped daemon.
+  it.each([
+    ['zero', 0],
+    ['negative', -5],
+    ['float', 1.5],
+    ['NaN', Number.NaN],
+  ])(
+    'rejects invalid promptDeadlineMs (%s) at boot (#4514 T2.9)',
+    async (_label, value) => {
+      await expect(
+        runQwenServe({
+          hostname: '127.0.0.1',
+          port: 0,
+          mode: 'http-bridge',
+          promptDeadlineMs: value,
+        }),
+      ).rejects.toThrow(/promptDeadlineMs/);
+    },
+  );
+
+  it.each([
+    ['zero', 0],
+    ['negative', -5],
+    ['float', 1.5],
+    ['NaN', Number.NaN],
+  ])(
+    'rejects invalid writerIdleTimeoutMs (%s) at boot (#4514 T2.9)',
+    async (_label, value) => {
+      await expect(
+        runQwenServe({
+          hostname: '127.0.0.1',
+          port: 0,
+          mode: 'http-bridge',
+          writerIdleTimeoutMs: value,
+        }),
+      ).rejects.toThrow(/writerIdleTimeoutMs/);
+    },
+  );
+
+  it('rejects promptDeadlineMs that exceeds the JS timer cap (#4514 T2.9 wenshao review)', async () => {
+    // Node silently compresses setTimeout delays > 2^31-1 ms to 1ms
+    // with a TimeoutOverflowWarning — an operator setting 30 days
+    // expecting "effectively no cap" would otherwise see every prompt
+    // 504 instantly. Boot-loud rejection with a clear error pointing
+    // at the cap prevents the footwound.
+    await expect(
+      runQwenServe({
+        hostname: '127.0.0.1',
+        port: 0,
+        mode: 'http-bridge',
+        promptDeadlineMs: 2_147_483_648, // one over 2^31 - 1
+      }),
+    ).rejects.toThrow(/Exceeds maximum JS timer delay/);
+  });
+
+  it('rejects writerIdleTimeoutMs that exceeds the JS timer cap (#4514 T2.9 wenshao review)', async () => {
+    await expect(
+      runQwenServe({
+        hostname: '127.0.0.1',
+        port: 0,
+        mode: 'http-bridge',
+        writerIdleTimeoutMs: 2_147_483_648,
+      }),
+    ).rejects.toThrow(/Exceeds maximum JS timer delay/);
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['whitespace only', '   '],
+    ['NaN', 'abc'],
+    ['float', '1.5'],
+    ['negative', '-5'],
+    ['zero', '0'],
+  ])(
+    'rejects invalid QWEN_SERVE_PROMPT_DEADLINE_MS env var (%s) at boot (#4514 T2.9)',
+    async (_label, value) => {
+      delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
+      process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'] = value;
+      try {
+        await expect(
+          runQwenServe({
+            hostname: '127.0.0.1',
+            port: 0,
+            mode: 'http-bridge',
+          }),
+        ).rejects.toThrow(/QWEN_SERVE_PROMPT_DEADLINE_MS/);
+      } finally {
+        delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
+      }
+    },
+  );
+
+  it('rejects QWEN_SERVE_PROMPT_DEADLINE_MS that exceeds JS timer cap (#4514 T2.9)', async () => {
+    delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
+    process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'] = '2147483648';
+    try {
+      await expect(
+        runQwenServe({
+          hostname: '127.0.0.1',
+          port: 0,
+          mode: 'http-bridge',
+        }),
+      ).rejects.toThrow(/Exceeds maximum JS timer delay/);
+    } finally {
+      delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
+    }
+  });
+
+  it('accepts a valid QWEN_SERVE_PROMPT_DEADLINE_MS env var (#4514 T2.9 happy path)', async () => {
+    // Pin the env-fallback shape end-to-end: env var → ServeOptions
+    // field → /capabilities advertises the conditional tag. Closes
+    // the "no tests at all" gap wenshao flagged on `parseDeadlineEnv`.
+    delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
+    process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'] = '30000';
+    try {
+      handle = await runQwenServe({
+        hostname: '127.0.0.1',
+        port: 0,
+        mode: 'http-bridge',
+      });
+      const port = (handle.server.address() as { port: number }).port;
+      const res = await fetch(`http://127.0.0.1:${port}/capabilities`);
+      const caps = (await res.json()) as { features: string[] };
+      expect(caps.features).toContain('prompt_absolute_deadline');
+    } finally {
+      delete process.env['QWEN_SERVE_PROMPT_DEADLINE_MS'];
+    }
+  });
+
   // Round 6 (wenshao R5 line 216): replaced the R3 `process.env`
   // mutation tests. `runQwenServe` now passes per-handle env
   // overrides via `BridgeOptions.childEnvOverrides`, NOT by mutating
@@ -5421,26 +5552,93 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
   });
 
   describe('POST /session/:id/prompt', () => {
-    it('rejects an invalid `deadlineMs` body field with 400', async () => {
-      // Symmetric with the `prompt` validator: malformed inputs fail
-      // loudly so the client doesn't silently lose their deadline
-      // request.
+    it.each([
+      ['negative', -5],
+      ['zero', 0],
+      ['float', 1.5],
+      ['string', 'abc'],
+      ['boolean', true],
+      ['object', { ms: 500 }],
+    ])(
+      // Note: `NaN` / `Infinity` aren't reachable here — JSON.stringify
+      // converts both to `null`, which the validator correctly treats
+      // as "absent" (same as `undefined`). The remaining cases exercise
+      // every reachable branch of the typeof / isFinite / isInteger /
+      // positive validator.
+      'rejects an invalid `deadlineMs` body field (%s) with 400',
+      async (_label, value) => {
+        // Symmetric with the `prompt` validator: malformed inputs fail
+        // loudly so the client doesn't silently lose their deadline
+        // request. Each branch of the validator (typeof / isFinite /
+        // isInteger / positive) gets covered.
+        const bridge = fakeBridge({
+          promptImpl: () => {
+            throw new Error('bridge must not be touched');
+          },
+        });
+        const app = createServeApp(baseOpts, undefined, { bridge });
+        const res = await request(app)
+          .post('/session/session-A/prompt')
+          .set('Host', `127.0.0.1:${baseOpts.port}`)
+          .send({
+            prompt: [{ type: 'text', text: 'hi' }],
+            deadlineMs: value,
+          });
+        expect(res.status).toBe(400);
+        expect(res.body.code).toBe('invalid_deadline_ms');
+        expect(bridge.promptCalls).toHaveLength(0);
+      },
+    );
+
+    it('exercises the catch-path `sendDeadlineResponseIfFired` (defense in depth)', async () => {
+      // The success-path 504 (deadline rejection wins the race) is
+      // exercised by `fires the server-side deadline ...` below. This
+      // test pins the OTHER branch: the bridge throws AbortError
+      // BEFORE the deadline rejection surfaces (e.g. the agent
+      // honored abort and threw synchronously). The catch block must
+      // still emit 504 via `sendDeadlineResponseIfFired` because
+      // `signal.reason` carries the typed deadline error.
+      let resolveBridgeWhenAborted: ((err: Error) => void) | undefined;
       const bridge = fakeBridge({
-        promptImpl: () => {
-          throw new Error('bridge must not be touched');
-        },
+        promptImpl: (_sid, _req, signal) =>
+          new Promise((_resolve, reject) => {
+            const onAbort = () => {
+              // Throw AbortError WITHOUT propagating the typed reason,
+              // simulating an agent / bridge that obeys abort but
+              // surfaces a generic AbortError instead of our typed one.
+              const abortErr = new DOMException(
+                'aborted by signal',
+                'AbortError',
+              );
+              reject(abortErr);
+            };
+            resolveBridgeWhenAborted = (err) => reject(err);
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
+          }),
       });
-      const app = createServeApp(baseOpts, undefined, { bridge });
+      const app = createServeApp(
+        { ...baseOpts, promptDeadlineMs: 50 },
+        undefined,
+        { bridge },
+      );
       const res = await request(app)
         .post('/session/session-A/prompt')
         .set('Host', `127.0.0.1:${baseOpts.port}`)
-        .send({
-          prompt: [{ type: 'text', text: 'hi' }],
-          deadlineMs: -5,
-        });
-      expect(res.status).toBe(400);
-      expect(res.body.code).toBe('invalid_deadline_ms');
-      expect(bridge.promptCalls).toHaveLength(0);
+        .send({ prompt: [{ type: 'text', text: 'slow' }] });
+      // Even though the bridge threw AbortError (caught by the
+      // DOMException branch, not the typed one), the helper still
+      // sees `abort.signal.reason instanceof PromptDeadlineExceededError`
+      // and emits the typed 504.
+      expect(res.status).toBe(504);
+      expect(res.body).toMatchObject({
+        code: 'prompt_deadline_exceeded',
+        errorKind: 'prompt_deadline_exceeded',
+        deadlineMs: 50,
+      });
+      // Defensively reference the rejecter so lint doesn't trim it; the
+      // closure isn't needed at runtime past the test.
+      expect(typeof resolveBridgeWhenAborted).toBe('function');
     });
 
     it('fires the server-side deadline and returns 504 with errorKind', async () => {
@@ -5775,6 +5973,85 @@ describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
     await reader.cancel().catch(() => undefined);
 
     expect(sawFirstEvent).toBe(true);
+    expect(sawEviction).toBe(false);
+  });
+
+  it('does NOT evict when active writes keep refreshing lastWriteAt (#4514 T2.9 wenshao review)', async () => {
+    // wenshao flagged that the existing "fires when idle" + "doesn't
+    // fire when unset" tests don't cover the case where REAL writes
+    // (event yields, not just heartbeats) refresh `lastWriteAt`
+    // inside `doWrite`. With idle timeout = 300ms and an event every
+    // 100ms, the timer should keep deferring — the connection stays
+    // alive even past several timeout cycles.
+    const bridge = fakeBridge({
+      async *subscribeImpl(_sessionId, _opts) {
+        // Yield 5 events at ~100ms intervals — well below the 300ms
+        // idle budget — then park forever. We expect no eviction in
+        // the read window.
+        for (let i = 1; i <= 5; i++) {
+          await new Promise<void>((r) => setTimeout(r, 100));
+          yield {
+            id: i,
+            v: 1,
+            type: 'session_update',
+            data: { tick: i },
+          };
+        }
+        await new Promise(() => {});
+      },
+    });
+    handle = await runQwenServe(
+      {
+        hostname: '127.0.0.1',
+        port: 0,
+        mode: 'http-bridge',
+        writerIdleTimeoutMs: 300,
+      },
+      { bridge },
+    );
+    const port = (handle.server.address() as { port: number }).port;
+    const res = await fetch(`http://127.0.0.1:${port}/session/sess-A/events`);
+    expect(res.status).toBe(200);
+
+    // Read for ~700ms — long enough that an IDLE writer would have
+    // been evicted twice over (300ms timeout, polled every ~250ms),
+    // but the per-100ms event stream refreshes lastWriteAt before the
+    // check fires.
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let sawEviction = false;
+    let sessionUpdates = 0;
+    const deadline = Date.now() + 700;
+    while (Date.now() < deadline) {
+      const readPromise = reader.read();
+      const wakeup = new Promise<{ value: undefined; done: false }>((r) => {
+        setTimeout(
+          () => r({ value: undefined, done: false }),
+          Math.max(0, deadline - Date.now() + 10),
+        );
+      });
+      const { value, done } = (await Promise.race([readPromise, wakeup])) as {
+        value: Uint8Array | undefined;
+        done: boolean;
+      };
+      if (done) break;
+      if (value === undefined) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        if (!raw || raw.startsWith(':') || raw.startsWith('retry:')) continue;
+        for (const line of raw.split('\n')) {
+          if (line.startsWith('event: session_update')) sessionUpdates += 1;
+          if (line.startsWith('event: client_evicted')) sawEviction = true;
+        }
+      }
+    }
+    await reader.cancel().catch(() => undefined);
+
+    expect(sessionUpdates).toBeGreaterThanOrEqual(3);
     expect(sawEviction).toBe(false);
   });
 });

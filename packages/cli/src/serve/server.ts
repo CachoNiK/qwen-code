@@ -214,15 +214,25 @@ export function resolvePromptDeadlineMs(
  * `200 { stopReason: 'cancelled' }`. Guarding `!res.writableEnded`
  * keeps this safe to call twice (success then catch race) and from
  * call sites where the socket may already be closing.
+ *
+ * `sessionId` is logged on stderr so operators triaging a 504 spike at
+ * the load balancer can grep `qwen serve: prompt deadline fired` and
+ * find the affected session — symmetric with the SSE writer-idle
+ * eviction log down in the events handler.
  */
 function sendDeadlineResponseIfFired(
   abort: AbortController,
   res: import('express').Response,
+  sessionId: string,
 ): boolean {
   if (!abort.signal.aborted) return false;
   const reason = abort.signal.reason;
   if (!(reason instanceof PromptDeadlineExceededError)) return false;
   if (res.writableEnded) return true;
+  writeStderrLine(
+    `qwen serve: prompt deadline fired (session ${sessionId}) — ` +
+      `deadlineMs=${reason.deadlineMs}`,
+  );
   res.status(504).json({
     error: reason.message,
     code: 'prompt_deadline_exceeded',
@@ -1328,6 +1338,10 @@ export function createServeApp(
       // This is the primary deadline-exceeded path now that the
       // route races the bridge against its own timer.
       if (err instanceof PromptDeadlineExceededError && !res.writableEnded) {
+        writeStderrLine(
+          `qwen serve: prompt deadline fired (session ${sessionId}) — ` +
+            `deadlineMs=${err.deadlineMs}`,
+        );
         res.status(504).json({
           error: err.message,
           code: 'prompt_deadline_exceeded',
@@ -1360,7 +1374,7 @@ export function createServeApp(
         // Defense in depth: if a race condition somehow had the bridge
         // throwing AbortError before our deadline rejection surfaced,
         // this still emits 504 via the helper.
-        sendDeadlineResponseIfFired(abort, res);
+        sendDeadlineResponseIfFired(abort, res, sessionId);
         return;
       }
       sendBridgeError(res, err, {

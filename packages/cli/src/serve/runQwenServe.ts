@@ -31,8 +31,27 @@ const QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS_ENV =
   'QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS';
 const SHUTDOWN_FORCE_CLOSE_MS = 5_000;
 
+// Node's `setTimeout`/`setInterval` silently compress delays larger
+// than `2^31 - 1` ms (~24.8 days) to 1ms, emitting a non-fatal
+// `TimeoutOverflowWarning`. An operator passing `--prompt-deadline-ms
+// 2592000000` (30 days, expecting "effectively no cap") would otherwise
+// see every prompt 504 instantly with no clear error. Bound both
+// deadline options at the JS timer ceiling and reject loudly above it
+// — same fail-loud stance the lower-bound positive-integer check takes.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 function isPositiveIntegerMs(value: number): boolean {
   return Number.isFinite(value) && Number.isInteger(value) && value > 0;
+}
+
+function assertTimerDelayInRange(name: string, value: number): void {
+  if (value > MAX_TIMER_DELAY_MS) {
+    throw new TypeError(
+      `Invalid ${name}: ${value}. Exceeds maximum JS timer delay of ` +
+        `${MAX_TIMER_DELAY_MS} ms (~24.8 days); Node would silently ` +
+        `compress longer delays to 1ms.`,
+    );
+  }
 }
 
 /**
@@ -40,21 +59,28 @@ function isPositiveIntegerMs(value: number): boolean {
  * an env var. Returns `undefined` when the var is absent (caller falls
  * back to the CLI option / `ServeOptions` field), throws when the var
  * is present but malformed so a typo fails the boot loudly instead of
- * silently disabling the deadline.
+ * silently disabling the deadline. Whitespace-only values are also
+ * treated as malformed (rather than silently "unset") — the JSDoc
+ * "fail loud on typo" promise applies symmetrically.
  */
 function parseDeadlineEnv(
   envName: string,
   raw: string | undefined,
 ): number | undefined {
   if (raw === undefined) return undefined;
+  // Don't early-return on empty/whitespace: `Number('')` and
+  // `Number(' ')` both yield `0`, which the positive-integer check
+  // below rejects with the standard error message. Silently treating
+  // `QWEN_SERVE_PROMPT_DEADLINE_MS=" "` as "not set" would let a
+  // shell-substitution typo slip past.
   const trimmed = raw.trim();
-  if (trimmed.length === 0) return undefined;
   const parsed = Number(trimmed);
   if (!isPositiveIntegerMs(parsed)) {
     throw new Error(
       `Invalid ${envName}="${raw}": must be a positive integer (milliseconds).`,
     );
   }
+  assertTimerDelayInRange(envName, parsed);
   return parsed;
 }
 
@@ -347,21 +373,21 @@ export async function runQwenServe(
   // loud so an embedded caller passing `{ promptDeadlineMs: -5 }`
   // doesn't end up with a daemon that silently fails to enforce the
   // cap, leaving the operator believing the timeout is active.
-  if (
-    opts.promptDeadlineMs !== undefined &&
-    !isPositiveIntegerMs(opts.promptDeadlineMs)
-  ) {
-    throw new TypeError(
-      `Invalid promptDeadlineMs: ${opts.promptDeadlineMs}. Must be a positive integer (milliseconds).`,
-    );
+  if (opts.promptDeadlineMs !== undefined) {
+    if (!isPositiveIntegerMs(opts.promptDeadlineMs)) {
+      throw new TypeError(
+        `Invalid promptDeadlineMs: ${opts.promptDeadlineMs}. Must be a positive integer (milliseconds).`,
+      );
+    }
+    assertTimerDelayInRange('promptDeadlineMs', opts.promptDeadlineMs);
   }
-  if (
-    opts.writerIdleTimeoutMs !== undefined &&
-    !isPositiveIntegerMs(opts.writerIdleTimeoutMs)
-  ) {
-    throw new TypeError(
-      `Invalid writerIdleTimeoutMs: ${opts.writerIdleTimeoutMs}. Must be a positive integer (milliseconds).`,
-    );
+  if (opts.writerIdleTimeoutMs !== undefined) {
+    if (!isPositiveIntegerMs(opts.writerIdleTimeoutMs)) {
+      throw new TypeError(
+        `Invalid writerIdleTimeoutMs: ${opts.writerIdleTimeoutMs}. Must be a positive integer (milliseconds).`,
+      );
+    }
+    assertTimerDelayInRange('writerIdleTimeoutMs', opts.writerIdleTimeoutMs);
   }
   // Per-handle env overrides: `undefined` value means "scrub this
   // var from the child env" — important when a different daemon
