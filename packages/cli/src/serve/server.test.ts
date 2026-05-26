@@ -5520,6 +5520,44 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       expect(res.body.deadlineMs).toBe(30);
     });
 
+    it('still emits 504 when the bridge IGNORES the abort signal (race contract)', async () => {
+      // The deadline must be a hard server-side guarantee, not contingent
+      // on the bridge / agent honoring AbortSignal. A buggy agent that
+      // never resolves its sendPrompt promise would, without the
+      // Promise.race in the prompt handler, keep the HTTP request open
+      // indefinitely and never emit the promised 504 — that was the
+      // Copilot finding on the initial T2.9 commit. This test exercises
+      // a non-cooperative bridge to lock the contract: deadline 50ms,
+      // bridge promise never settles, route still returns 504 within a
+      // reasonable budget.
+      const bridge = fakeBridge({
+         
+        promptImpl: (_sid, _req, _signal) => new Promise(() => {}),
+      });
+      const app = createServeApp(
+        { ...baseOpts, promptDeadlineMs: 50 },
+        undefined,
+        { bridge },
+      );
+      const res = await request(app)
+        .post('/session/session-A/prompt')
+        .set('Host', `127.0.0.1:${baseOpts.port}`)
+        .send({ prompt: [{ type: 'text', text: 'slow' }] });
+      expect(res.status).toBe(504);
+      expect(res.body).toMatchObject({
+        code: 'prompt_deadline_exceeded',
+        errorKind: 'prompt_deadline_exceeded',
+        deadlineMs: 50,
+      });
+      // The signal was still aborted with the typed reason as best-
+      // effort wind-down — the agent has every chance to clean up
+      // its FIFO slot even though we no longer wait for it.
+      expect(bridge.promptCalls[0]?.signal?.aborted).toBe(true);
+      expect(bridge.promptCalls[0]?.signal?.reason).toBeInstanceOf(
+        PromptDeadlineExceededError,
+      );
+    });
+
     it('does not interfere with normal prompt completion when the flag is unset', async () => {
       // The deadline path must be 100% off by default. A 200 OK with
       // the bridge's stopReason is the bit-for-bit pre-PR contract.

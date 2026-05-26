@@ -1247,30 +1247,42 @@ export function createServeApp(
     };
     res.once('close', onResClose);
     // T2.9: arm the server-side wallclock deadline (if configured).
+    // T2.9: arm the server-side wallclock deadline (if configured).
     // `resolvePromptDeadlineMs` returns `undefined` when the server
     // flag is unset / 0, preserving the legacy "client disconnect is
-    // the only auto-cancel" behavior bit-for-bit. On expiry we abort
-    // with a typed reason so the catch block can branch on identity
-    // (instanceof) rather than re-parsing the signal.
+    // the only auto-cancel" behavior bit-for-bit. When a deadline IS
+    // configured we Promise.race the bridge call against an explicit
+    // rejecting timer — without the race, a non-cooperative agent
+    // that ignores AbortSignal could keep the HTTP request open
+    // indefinitely (the FIXME at httpAcpBridge.ts:2689 was promised
+    // closed by T2.9 in the PR description; relying on the bridge
+    // alone wouldn't deliver). The race makes the 504 a hard
+    // guarantee independent of bridge cooperation; `abort.abort` is
+    // still called as best-effort wind-down so the agent's FIFO slot
+    // is freed if it does honor the signal.
     const effectiveDeadlineMs = resolvePromptDeadlineMs(
       opts.promptDeadlineMs,
       requestDeadlineMs,
     );
     let deadlineTimer: NodeJS.Timeout | undefined;
-    if (effectiveDeadlineMs !== undefined) {
-      deadlineTimer = setTimeout(() => {
-        if (!abort.signal.aborted && !res.writableEnded) {
-          // Passing a typed reason lets the catch block tell the
-          // deadline-fired path apart from a client-disconnect or an
-          // internal bridge abort that happens to be an AbortError.
-          abort.abort(new PromptDeadlineExceededError(effectiveDeadlineMs));
-        }
-      }, effectiveDeadlineMs);
-      // unref so a still-armed timer can't keep the daemon alive past
-      // shutdown (the cleanup paths below also clearTimeout, but defense
-      // in depth — the prompt handler is one of many places).
-      deadlineTimer.unref();
-    }
+    const deadlinePromise: Promise<never> | undefined =
+      effectiveDeadlineMs !== undefined
+        ? new Promise<never>((_, reject) => {
+            deadlineTimer = setTimeout(() => {
+              const err = new PromptDeadlineExceededError(effectiveDeadlineMs);
+              // Reject FIRST so Promise.race resolves deterministically
+              // with the typed deadline error; the bridge's own
+              // AbortError rejection (if the agent honors abort)
+              // would otherwise race the route's microtask queue and
+              // surface as a generic AbortError in the catch path.
+              reject(err);
+              if (!abort.signal.aborted) abort.abort(err);
+            }, effectiveDeadlineMs);
+            // unref so a still-armed timer can't keep the daemon alive
+            // past shutdown.
+            deadlineTimer.unref();
+          })
+        : undefined;
     const clientId = parseClientIdHeader(req, res);
     if (clientId === null) {
       res.off('close', onResClose);
@@ -1289,7 +1301,7 @@ export function createServeApp(
       // that point switch this to an explicit pick. The same
       // pattern repeats on cancel / model below; review them all
       // together when adding new bridge-trusted fields.
-      const result = await bridge.sendPrompt(
+      const bridgePromise = bridge.sendPrompt(
         sessionId,
         {
           ...(body as object),
@@ -1299,14 +1311,32 @@ export function createServeApp(
         abort.signal,
         clientId !== undefined ? { clientId } : undefined,
       );
-      // T2.9: a well-behaved agent that honored the deadline-fired
-      // abort resolves with `{ stopReason: 'cancelled' }` instead of
-      // throwing AbortError — the catch path below misses those, so
-      // check on the success path too. See helper JSDoc for full
-      // rationale.
-      if (sendDeadlineResponseIfFired(abort, res)) return;
+      // T2.9: when the deadline race fires first, the underlying
+      // bridge promise becomes an orphan that may eventually settle
+      // minutes later (especially against a buggy agent). Tail-attach
+      // a no-op handler so its eventual rejection doesn't surface as
+      // an unhandledRejection — the 504 has already been sent and the
+      // route has no further use for the result.
+      if (deadlinePromise !== undefined) {
+        bridgePromise.catch(() => undefined);
+      }
+      const result = await (deadlinePromise !== undefined
+        ? Promise.race([bridgePromise, deadlinePromise])
+        : bridgePromise);
       res.status(200).json(result);
     } catch (err) {
+      // T2.9: the deadline race won — emit the typed 504 directly.
+      // This is the primary deadline-exceeded path now that the
+      // route races the bridge against its own timer.
+      if (err instanceof PromptDeadlineExceededError && !res.writableEnded) {
+        res.status(504).json({
+          error: err.message,
+          code: 'prompt_deadline_exceeded',
+          errorKind: 'prompt_deadline_exceeded',
+          deadlineMs: err.deadlineMs,
+        });
+        return;
+      }
       // The HTTP client disconnecting fires the abort path above and
       // the bridge re-throws as `AbortError`. That's a normal
       // wind-down, not an error worth a 500 + stderr stack trace.
@@ -1328,6 +1358,9 @@ export function createServeApp(
         err.name === 'AbortError' &&
         abort.signal.aborted
       ) {
+        // Defense in depth: if a race condition somehow had the bridge
+        // throwing AbortError before our deadline rejection surfaced,
+        // this still emits 504 via the helper.
         sendDeadlineResponseIfFired(abort, res);
         return;
       }
@@ -1960,13 +1993,16 @@ export function createServeApp(
 
     // T2.9: arm the SSE writer idle timeout (if configured). Distinct
     // from the heartbeat above: heartbeat = "try to ping every 15s";
-    // this = "if no write SUCCEEDED for N ms, force-evict." A value <
-    // 15s is effectively a no-op because the next heartbeat's drain
-    // would refresh `lastWriteAt` before this fires — documented in
-    // `--writer-idle-timeout-ms` help text. The interval polls at
-    // 1/4 the budget (bounded by [250ms, 5s]) so tests using short
-    // budgets still detect promptly, while long production budgets
-    // stay cheap (one wakeup per ~1-25s).
+    // this = "if no write SUCCEEDED for N ms, force-evict." Values
+    // BELOW the 15s heartbeat interval WILL evict otherwise-healthy
+    // idle connections before the first heartbeat fires — they're not
+    // a no-op. Production deployments should pick a value comfortably
+    // above 15s (e.g. 30000–300000ms) so legitimate idle streams stay
+    // alive and only genuinely stuck writers are reaped; small values
+    // are useful for tests / short-lived dev sessions. The interval
+    // polls at 1/4 the budget (bounded by [250ms, 5s]) so tests
+    // using short budgets still detect promptly, while long
+    // production budgets stay cheap (one wakeup per ~1-25s).
     if (trackWriterIdle) {
       // Narrowed by `trackWriterIdle`; the const assertion keeps
       // TypeScript happy inside the closure without re-reading opts.

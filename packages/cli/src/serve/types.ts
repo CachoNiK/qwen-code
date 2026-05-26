@@ -163,13 +163,15 @@ export interface ServeOptions {
    * itself: heartbeat = "try to ping every 15s"; this = "if no flush
    * SUCCEEDED for N ms, force-evict."
    *
-   * Defaults to `0` / unset (= unlimited, preserves current behavior
+   * Leave unset to disable (= unlimited, preserves current behavior
    * where only TCP-level back-pressure / RST detects a dead client).
-   * Operator-meaningful values are well above the 15s heartbeat
-   * interval — a value < 15s would just race the next heartbeat's
-   * successful flush refreshing `lastWriteAt`, making the timer a
-   * no-op. Positive finite integer required; `0`, `NaN`, non-integer,
-   * or negative values throw at boot.
+   * Production deployments should pick a value comfortably ABOVE the
+   * 15s heartbeat (e.g. 30000–300000ms) so legitimate idle streams
+   * stay alive; values below 15s will evict otherwise-healthy
+   * connections BEFORE the first heartbeat fires (useful only for
+   * tests or short-lived dev sessions where that's intentional).
+   * Positive finite integer required; `0`, `NaN`, non-integer, or
+   * negative values throw at boot — the only "off" state is `undefined`.
    */
   writerIdleTimeoutMs?: number;
 }

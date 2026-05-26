@@ -174,9 +174,11 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
           'this long — neither a real event nor the 15s heartbeat — ' +
           'the daemon emits a terminal client_evicted frame with ' +
           'reason=writer_idle_timeout and closes the stream. ' +
-          'Operator-meaningful values are well above the 15s heartbeat ' +
-          'interval; smaller values are no-ops because the next ' +
-          'heartbeat refreshes the timer. Falls back to the ' +
+          'Production values should be comfortably above the 15s ' +
+          'heartbeat (e.g. 30000–300000ms); values below 15s WILL ' +
+          'evict otherwise-healthy idle streams before the first ' +
+          'heartbeat fires (intentional only for tests / short-lived ' +
+          'dev sessions). Falls back to the ' +
           'QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS env var when omitted. ' +
           'Defaults to unset (= unlimited). Positive integer.',
       }) as unknown as Argv<ServeArgs>,
