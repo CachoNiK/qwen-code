@@ -233,13 +233,20 @@ function emitPromptDeadline504(
  * response was sent so callers can short-circuit their normal success
  * / error path.
  *
- * The check runs on BOTH the success and the catch path of the prompt
- * handler: a well-behaved agent honoring abort returns
- * `{ stopReason: 'cancelled' }` without throwing, so the catch path
- * alone misses those cases and the client would get a misleading
- * `200 { stopReason: 'cancelled' }`. Guarding `!res.writableEnded`
- * keeps this safe to call twice (success then catch race) and from
- * call sites where the socket may already be closing.
+ * **Called once** — from the `AbortError` catch branch in the prompt
+ * handler, as defense-in-depth. Under the `Promise.race` semantics
+ * the success path doesn't need it: if the bridge resolved first then
+ * the deadline rejection hasn't surfaced yet (otherwise the race
+ * would have rejected first via `PromptDeadlineExceededError`), so
+ * the typed 504 is already emitted in the catch's first branch. The
+ * helper exists for the narrow case where the bridge re-throws a
+ * generic `AbortError` (no typed reason propagation) after we
+ * armed `abort.abort(new PromptDeadlineExceededError(...))` —
+ * `signal.reason` still carries the typed error and the 504 lands.
+ *
+ * Guarding `!res.writableEnded` makes this safe against the
+ * client-disconnect race (writableEnded already true when the helper
+ * runs).
  */
 function sendDeadlineResponseIfFired(
   abort: AbortController,
@@ -1349,8 +1356,17 @@ export function createServeApp(
       // T2.9: the deadline race won — emit the typed 504 directly.
       // This is the primary deadline-exceeded path now that the
       // route races the bridge against its own timer.
-      if (err instanceof PromptDeadlineExceededError && !res.writableEnded) {
-        emitPromptDeadline504(res, err, sessionId);
+      //
+      // The `return` MUST fire on every `PromptDeadlineExceededError`,
+      // including the writableEnded race (client disconnected in the
+      // same tick the deadline timer fired). Without the early return,
+      // the typed error would fall through to the AbortError branch
+      // (false — not a DOMException), then `sendBridgeError`, which
+      // would call `res.status(500).json(...)` on an already-ended
+      // response and trip `ERR_STREAM_WRITE_AFTER_END`. wenshao
+      // review #4530 inline #3 (Critical).
+      if (err instanceof PromptDeadlineExceededError) {
+        if (!res.writableEnded) emitPromptDeadline504(res, err, sessionId);
         return;
       }
       // The HTTP client disconnecting fires the abort path above and
@@ -2058,12 +2074,27 @@ export function createServeApp(
         } catch {
           /* socket already destroyed; nothing to send. */
         }
-        writeStderrLine(
-          `qwen serve: evicting SSE client (session ${sessionId}) — ` +
-            `writer idle for ${idleForMs}ms > ${writerIdleTimeoutMs}ms timeout`,
-        );
+        // wenshao review #4530 inline #2: wrap stderr + res.end so an
+        // EPIPE on the stderr pipe (or a synchronous throw from
+        // `res.end()` against a destroyed socket) can't escape this
+        // interval callback. If it did, `cleanup()` wouldn't run, the
+        // heartbeat + idle timers would never clear, and every
+        // subsequent tick would re-throw — turning one transient
+        // failure into a permanent uncaughtException loop.
+        try {
+          writeStderrLine(
+            `qwen serve: evicting SSE client (session ${sessionId}) — ` +
+              `writer idle for ${idleForMs}ms > ${writerIdleTimeoutMs}ms timeout`,
+          );
+        } catch {
+          /* stderr pipe closed; eviction is still happening. */
+        }
         cleanup();
-        if (!res.writableEnded) res.end();
+        try {
+          if (!res.writableEnded) res.end();
+        } catch {
+          /* socket already destroyed; nothing more to do. */
+        }
       }, checkIntervalMs);
       idleTimer.unref();
     }

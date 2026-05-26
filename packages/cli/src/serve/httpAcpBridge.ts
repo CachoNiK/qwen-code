@@ -2693,8 +2693,12 @@ export function createHttpAcpBridge(opts: BridgeOptions): HttpAcpBridge {
         // (`--prompt-deadline-ms` + `Promise.race` in `server.ts`'s
         // prompt handler) so the HTTP request still 504s on
         // schedule. The bridge call becomes an orphan with a
-        // tail-attached `.catch()` and is reclaimed when the session
-        // closes or the next prompt arrives — adding a bridge-level
+        // tail-attached `.catch()` and is reclaimed only when the
+        // session closes (or the agent eventually cooperates) —
+        // subsequent prompts on the same session chain BEHIND the
+        // orphan via `entry.promptQueue` (see L2754 / L2664) and
+        // block on its eventual settlement, so the FIFO is not
+        // self-healing from this state. Adding a bridge-level
         // deadline here would also work, but would need its own
         // error type + retry semantics, which the route layer
         // already handles cleanly.

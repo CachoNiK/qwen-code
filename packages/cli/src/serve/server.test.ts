@@ -3674,6 +3674,47 @@ describe('runQwenServe', () => {
     expect(caps.features).toContain('prompt_absolute_deadline');
   });
 
+  // wenshao review #4530 inline #5: sibling env var
+  // `QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS` had zero dedicated coverage
+  // — a copy-paste error reading the wrong env-var name in
+  // `runQwenServe` would have passed all existing tests. Mirror the
+  // prompt-deadline env-var triad (sad-path / over-cap / happy-path)
+  // for the writer-idle env var.
+  it('rejects invalid QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS env var at boot (#4514 T2.9)', async () => {
+    process.env['QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS'] = 'abc';
+    await expect(
+      runQwenServe({
+        hostname: '127.0.0.1',
+        port: 0,
+        mode: 'http-bridge',
+      }),
+    ).rejects.toThrow(/QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS/);
+  });
+
+  it('rejects QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS that exceeds JS timer cap (#4514 T2.9)', async () => {
+    process.env['QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS'] = '2147483648';
+    await expect(
+      runQwenServe({
+        hostname: '127.0.0.1',
+        port: 0,
+        mode: 'http-bridge',
+      }),
+    ).rejects.toThrow(/Exceeds maximum JS timer delay/);
+  });
+
+  it('accepts a valid QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS env var (#4514 T2.9 happy path)', async () => {
+    process.env['QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS'] = '60000';
+    handle = await runQwenServe({
+      hostname: '127.0.0.1',
+      port: 0,
+      mode: 'http-bridge',
+    });
+    const port = (handle.server.address() as { port: number }).port;
+    const res = await fetch(`http://127.0.0.1:${port}/capabilities`);
+    const caps = (await res.json()) as { features: string[] };
+    expect(caps.features).toContain('writer_idle_timeout');
+  });
+
   // Round 6 (wenshao R5 line 216): replaced the R3 `process.env`
   // mutation tests. `runQwenServe` now passes per-handle env
   // overrides via `BridgeOptions.childEnvOverrides`, NOT by mutating
@@ -5580,6 +5621,78 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
         expect(bridge.promptCalls).toHaveLength(0);
       },
     );
+
+    it('returns cleanly when client disconnects in the same tick the deadline fires (wenshao review #3)', async () => {
+      // Critical regression from wenshao's CHANGES_REQUESTED on #4530:
+      // when `res.writableEnded` was true at the moment the deadline
+      // rejection surfaced, the early code `if (err instanceof
+      // PromptDeadlineExceededError && !res.writableEnded) { ...
+      // return; }` would skip BOTH the body AND the return, fall
+      // through to `sendBridgeError`, and try to write 500 to an
+      // already-ended response → ERR_STREAM_WRITE_AFTER_END.
+      //
+      // We force the race by destroying the client socket
+      // immediately after the bridge starts the prompt, so by the
+      // time the 50ms deadline fires the response is already ended.
+      // The route MUST handle this without throwing — assertion is
+      // implicit: a thrown uncaughtException would fail the test.
+      let promptStarted: (() => void) | undefined;
+      const promptStartedPromise = new Promise<void>((r) => {
+        promptStarted = r;
+      });
+      const bridge = fakeBridge({
+        promptImpl: (_sid, _req, signal) =>
+          new Promise((resolve) => {
+            promptStarted!();
+            const onAbort = () => resolve({ stopReason: 'cancelled' });
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
+          }),
+      });
+      const localHandle = await runQwenServe(
+        {
+          hostname: '127.0.0.1',
+          port: 0,
+          mode: 'http-bridge',
+          promptDeadlineMs: 50,
+        },
+        { bridge },
+      );
+      try {
+        const port = (localHandle.server.address() as { port: number }).port;
+        const http = await import('node:http');
+        const reqBody = JSON.stringify({
+          prompt: [{ type: 'text', text: 'slow' }],
+        });
+        const httpReq = http.request({
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/session/sess-A/prompt',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(reqBody),
+          },
+        });
+        httpReq.on('error', () => {});
+        httpReq.write(reqBody);
+        httpReq.end();
+        await promptStartedPromise;
+        // Destroy the client socket so `res.writableEnded` is true by
+        // the time the 50ms deadline fires.
+        httpReq.destroy();
+        // Give the deadline timer time to fire + the route's catch
+        // block to handle the race.
+        await new Promise((r) => setTimeout(r, 200));
+        expect(bridge.promptCalls).toHaveLength(1);
+        // The bridge's signal MUST still have been aborted with the
+        // typed reason — the cleanup path still runs even though the
+        // response was already ended.
+        expect(bridge.promptCalls[0]?.signal?.aborted).toBe(true);
+      } finally {
+        await localHandle.close();
+      }
+    });
 
     it('exercises the catch-path `sendDeadlineResponseIfFired` (defense in depth)', async () => {
       // The success-path 504 (deadline rejection wins the race) is
