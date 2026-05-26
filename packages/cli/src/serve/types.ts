@@ -132,6 +132,46 @@ export interface ServeOptions {
    * `warn` when budget set / `off` when budget unset.
    */
   mcpBudgetMode?: 'enforce' | 'warn' | 'off';
+  /**
+   * Issue #4514 T2.9. Server-side wallclock cap on a single
+   * `POST /session/:id/prompt` from receipt to completion. When the
+   * deadline fires the daemon aborts the prompt's AbortController and
+   * responds with `504` + `errorKind: 'prompt_deadline_exceeded'`.
+   *
+   * Defaults to `0` / unset (= unlimited, preserves the current
+   * behavior where only HTTP-client disconnect cancels a prompt). A
+   * per-prompt request body field `deadlineMs` can SHORTEN the
+   * effective deadline below this cap but never EXTEND it — operators
+   * stay the upper bound. Positive finite integer required; `0`,
+   * `NaN`, non-integer, or negative values throw at boot.
+   *
+   * Heartbeat (15s) + AbortSignal on client disconnect already cover
+   * the local-loopback case; this flag is the explicit app-layer
+   * deadline for remote / long-running deployments where a buggy
+   * agent could otherwise hold the prompt FIFO open indefinitely
+   * (see `httpAcpBridge.ts` Stage-2 FIXME).
+   */
+  promptDeadlineMs?: number;
+  /**
+   * Issue #4514 T2.9. Per-SSE-connection idle deadline. When no write
+   * has SUCCESSFULLY flushed for at least this many ms — neither a
+   * real event nor the 15s heartbeat — the daemon assumes the writer
+   * is stuck (NAT silently dropped the flow, peer process froze with
+   * a half-full kernel send buffer, etc.) and emits a terminal
+   * `client_evicted` frame with `reason: 'writer_idle_timeout'`
+   * before tearing the connection down. Distinct from `heartbeat`
+   * itself: heartbeat = "try to ping every 15s"; this = "if no flush
+   * SUCCEEDED for N ms, force-evict."
+   *
+   * Defaults to `0` / unset (= unlimited, preserves current behavior
+   * where only TCP-level back-pressure / RST detects a dead client).
+   * Operator-meaningful values are well above the 15s heartbeat
+   * interval — a value < 15s would just race the next heartbeat's
+   * successful flush refreshing `lastWriteAt`, making the timer a
+   * no-op. Positive finite integer required; `0`, `NaN`, non-integer,
+   * or negative values throw at boot.
+   */
+  writerIdleTimeoutMs?: number;
 }
 
 /**

@@ -157,6 +157,82 @@ export interface ServeAppDeps {
 }
 
 /**
+ * Issue #4514 T2.9. Sentinel passed as `AbortController.abort(reason)`
+ * when a prompt exceeds its server-configured wallclock. The catch
+ * block on `POST /session/:id/prompt` distinguishes
+ * `instanceof PromptDeadlineExceededError` (→ HTTP 504 with the typed
+ * `errorKind`) from the existing client-disconnect path (→ swallow,
+ * socket is gone). Exported so tests can match on the class identity
+ * without parsing the response body for the kind string.
+ */
+export class PromptDeadlineExceededError extends Error {
+  readonly deadlineMs: number;
+  constructor(deadlineMs: number) {
+    super(`prompt exceeded the ${deadlineMs}ms deadline`);
+    this.name = 'PromptDeadlineExceededError';
+    this.deadlineMs = deadlineMs;
+  }
+}
+
+/**
+ * Issue #4514 T2.9. Resolve the effective per-prompt wallclock from
+ * the server flag + an optional request body override. Returns
+ * `undefined` when no deadline applies (server flag is unset / 0).
+ * When the server flag is set, the request override may SHORTEN the
+ * deadline but never EXTEND it — operators stay the upper bound.
+ *
+ * Exported (named) for the unit test that asserts the capping
+ * contract without spinning up an HTTP listener.
+ */
+export function resolvePromptDeadlineMs(
+  serverMs: number | undefined,
+  requestMs: number | undefined,
+): number | undefined {
+  if (serverMs === undefined || !Number.isFinite(serverMs) || serverMs <= 0) {
+    return undefined;
+  }
+  if (
+    requestMs === undefined ||
+    !Number.isFinite(requestMs) ||
+    requestMs <= 0
+  ) {
+    return serverMs;
+  }
+  return Math.min(serverMs, requestMs);
+}
+
+/**
+ * Issue #4514 T2.9. Inspect an AbortController's `signal.reason` and,
+ * when it's a `PromptDeadlineExceededError`, send the canonical 504
+ * response. Returns `true` when the response was sent so callers can
+ * short-circuit their normal success / error path.
+ *
+ * The check runs on BOTH the success and the catch path of the prompt
+ * handler: a well-behaved agent honoring abort returns
+ * `{ stopReason: 'cancelled' }` without throwing, so the catch path
+ * alone misses those cases and the client would get a misleading
+ * `200 { stopReason: 'cancelled' }`. Guarding `!res.writableEnded`
+ * keeps this safe to call twice (success then catch race) and from
+ * call sites where the socket may already be closing.
+ */
+function sendDeadlineResponseIfFired(
+  abort: AbortController,
+  res: import('express').Response,
+): boolean {
+  if (!abort.signal.aborted) return false;
+  const reason = abort.signal.reason;
+  if (!(reason instanceof PromptDeadlineExceededError)) return false;
+  if (res.writableEnded) return true;
+  res.status(504).json({
+    error: reason.message,
+    code: 'prompt_deadline_exceeded',
+    errorKind: 'prompt_deadline_exceeded',
+    deadlineMs: reason.deadlineMs,
+  });
+  return true;
+}
+
+/**
  * Build the Express app for `qwen serve`. Pure function — no side effects on
  * the network or process; `runQwenServe` does the listen/signal handling.
  *
@@ -542,8 +618,19 @@ export function createServeApp(
       // ONLY when the operator opted in. Tag presence = behavior is
       // on; older daemons without this PR omit the tag and SDKs that
       // post-PR feature-detect on it stay backward compatible.
+      // T2.9: same opt-in shape for `prompt_absolute_deadline` and
+      // `writer_idle_timeout` — tags appear only when the matching
+      // CLI flag / env var is set, so SDK consumers can branch on
+      // presence before sending a per-prompt `deadlineMs` (which
+      // older daemons would silently drop).
       features: getAdvertisedServeFeatures(undefined, {
         requireAuth: opts.requireAuth === true,
+        ...(opts.promptDeadlineMs !== undefined
+          ? { promptDeadlineMs: opts.promptDeadlineMs }
+          : {}),
+        ...(opts.writerIdleTimeoutMs !== undefined
+          ? { writerIdleTimeoutMs: opts.writerIdleTimeoutMs }
+          : {}),
       }),
       modelServices: [],
       // #3803 §02: surface the bound workspace so clients can detect
@@ -1119,6 +1206,29 @@ export function createServeApp(
       });
       return;
     }
+    // T2.9: validate the optional per-prompt `deadlineMs` override BEFORE
+    // we touch the abort controller — a malformed value is operator-
+    // visible client error (400) rather than silently dropped (which
+    // would let the client believe their deadline was active when it
+    // wasn't). Capping vs the server flag happens later, after we
+    // know what the server is willing to enforce.
+    const rawRequestDeadline = body['deadlineMs'];
+    let requestDeadlineMs: number | undefined;
+    if (rawRequestDeadline !== undefined && rawRequestDeadline !== null) {
+      if (
+        typeof rawRequestDeadline !== 'number' ||
+        !Number.isFinite(rawRequestDeadline) ||
+        !Number.isInteger(rawRequestDeadline) ||
+        rawRequestDeadline <= 0
+      ) {
+        res.status(400).json({
+          error: '`deadlineMs` must be a positive integer (milliseconds)',
+          code: 'invalid_deadline_ms',
+        });
+        return;
+      }
+      requestDeadlineMs = rawRequestDeadline;
+    }
     // Propagate HTTP-client disconnect to an ACP cancel notification so
     // the agent winds down promptly and the per-session FIFO doesn't
     // stay blocked on a dead client. Detached after the prompt settles.
@@ -1136,9 +1246,35 @@ export function createServeApp(
       if (!res.writableEnded) abort.abort();
     };
     res.once('close', onResClose);
+    // T2.9: arm the server-side wallclock deadline (if configured).
+    // `resolvePromptDeadlineMs` returns `undefined` when the server
+    // flag is unset / 0, preserving the legacy "client disconnect is
+    // the only auto-cancel" behavior bit-for-bit. On expiry we abort
+    // with a typed reason so the catch block can branch on identity
+    // (instanceof) rather than re-parsing the signal.
+    const effectiveDeadlineMs = resolvePromptDeadlineMs(
+      opts.promptDeadlineMs,
+      requestDeadlineMs,
+    );
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    if (effectiveDeadlineMs !== undefined) {
+      deadlineTimer = setTimeout(() => {
+        if (!abort.signal.aborted && !res.writableEnded) {
+          // Passing a typed reason lets the catch block tell the
+          // deadline-fired path apart from a client-disconnect or an
+          // internal bridge abort that happens to be an AbortError.
+          abort.abort(new PromptDeadlineExceededError(effectiveDeadlineMs));
+        }
+      }, effectiveDeadlineMs);
+      // unref so a still-armed timer can't keep the daemon alive past
+      // shutdown (the cleanup paths below also clearTimeout, but defense
+      // in depth — the prompt handler is one of many places).
+      deadlineTimer.unref();
+    }
     const clientId = parseClientIdHeader(req, res);
     if (clientId === null) {
       res.off('close', onResClose);
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
       return;
     }
     try {
@@ -1163,6 +1299,14 @@ export function createServeApp(
         abort.signal,
         clientId !== undefined ? { clientId } : undefined,
       );
+      // T2.9: even on a "successful" bridge resolution we may owe the
+      // client a 504. A well-behaved agent that honors abort returns
+      // `{ stopReason: 'cancelled' }` without throwing AbortError; the
+      // catch block below then never runs and the client would
+      // otherwise see a misleading 200. Check the abort reason on the
+      // success path too so the typed `errorKind` response is
+      // deterministic regardless of agent behavior.
+      if (sendDeadlineResponseIfFired(abort, res)) return;
       res.status(200).json(result);
     } catch (err) {
       // The HTTP client disconnecting fires the abort path above and
@@ -1186,6 +1330,10 @@ export function createServeApp(
         err.name === 'AbortError' &&
         abort.signal.aborted
       ) {
+        // T2.9: if the abort fired because the deadline expired (vs
+        // the client disconnecting), emit a typed 504 so callers can
+        // branch on `errorKind: 'prompt_deadline_exceeded'`.
+        sendDeadlineResponseIfFired(abort, res);
         return;
       }
       sendBridgeError(res, err, {
@@ -1194,6 +1342,7 @@ export function createServeApp(
       });
     } finally {
       res.off('close', onResClose);
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
     }
   });
 
@@ -1701,6 +1850,15 @@ export function createServeApp(
     // SSE frames on the wire. The chain is single-flight: each call
     // waits for the previous write to settle before scheduling its own.
     let writeChain: Promise<void> = Promise.resolve();
+    // T2.9: epoch (ms) of the last write that fully resolved — either
+    // synchronous `res.write` returned `true`, or the async `drain`
+    // fired. The idle-timeout interval below compares
+    // `Date.now() - lastWriteAt` against the configured budget; a
+    // writer that stalls indefinitely on `drain` will never refresh
+    // this stamp, so the timer fires and forces cleanup. Initialized
+    // to "now" because cleanup runs only after the FIRST stall, and
+    // the SSE handshake itself counts as activity.
+    let lastWriteAt = Date.now();
     const doWrite = (chunk: string): Promise<void> =>
       new Promise((resolve, reject) => {
         if (res.writableEnded) {
@@ -1723,12 +1881,14 @@ export function createServeApp(
           return;
         }
         if (ok) {
+          lastWriteAt = Date.now();
           resolve();
           return;
         }
         const onDrain = () => {
           res.off('close', onClose);
           res.off('error', onError);
+          lastWriteAt = Date.now();
           resolve();
         };
         const onClose = () => {
@@ -1767,13 +1927,16 @@ export function createServeApp(
     // notice a dead client through write-back-pressure. Comment frame is
     // ignored by EventSource.
     //
-    // KNOWN GAP: this only catches dead connections via write
-    // back-pressure on heartbeat itself. A network partition without TCP
-    // RST can leave the connection looking alive (no FIN received) for
-    // however long Node's keepalive probes take to time out — usually
-    // ~2 hours by default, configurable via `server.keepAliveTimeout`.
-    // Stage 2 may add an explicit application-level idle timeout
-    // (last-byte-written tracking + per-connection deadline).
+    // T2.9 (issue #4514): the 15s heartbeat detects a TCP-dead writer
+    // via `drain` back-pressure on the comment frame itself. The
+    // `--writer-idle-timeout-ms` flag below adds the orthogonal
+    // application-level guard: if the LAST SUCCESSFUL FLUSH (any
+    // write — heartbeat, replay frame, live event) is older than the
+    // configured budget, the writer is considered stuck (NAT silently
+    // dropping flows, peer process frozen, etc.) and we force a
+    // terminal `client_evicted` frame + cleanup. The historical "Stage
+    // 2 may add an explicit application-level idle timeout" gap
+    // referenced here is now closed when the flag is set.
     const heartbeatTimer = setInterval(() => {
       if (!res.writableEnded) {
         // Heartbeat writes are best-effort; failure swallowed via the
@@ -1783,10 +1946,72 @@ export function createServeApp(
     }, 15_000);
     heartbeatTimer.unref();
 
+    // T2.9: declare the idle-timer slot up-front so `cleanup` below can
+    // clear it unconditionally. The actual interval is armed only when
+    // `--writer-idle-timeout-ms` is configured.
+    let idleTimer: NodeJS.Timeout | undefined;
+
     const cleanup = () => {
       clearInterval(heartbeatTimer);
+      if (idleTimer !== undefined) clearInterval(idleTimer);
       abort.abort();
     };
+
+    // T2.9: arm the SSE writer idle timeout (if configured). Distinct
+    // from the heartbeat above: heartbeat = "try to ping every 15s";
+    // this = "if no write SUCCEEDED for N ms, force-evict." A value <
+    // 15s is effectively a no-op because the next heartbeat's drain
+    // would refresh `lastWriteAt` before this fires — documented in
+    // `--writer-idle-timeout-ms` help text. The interval polls at
+    // 1/4 the budget (bounded by [250ms, 5s]) so tests using short
+    // budgets still detect promptly, while long production budgets
+    // stay cheap (one wakeup per ~1-25s).
+    const writerIdleTimeoutMs = opts.writerIdleTimeoutMs;
+    if (writerIdleTimeoutMs !== undefined && writerIdleTimeoutMs > 0) {
+      const checkIntervalMs = Math.max(
+        250,
+        Math.min(5_000, Math.floor(writerIdleTimeoutMs / 4)),
+      );
+      idleTimer = setInterval(() => {
+        if (res.writableEnded) return;
+        const idleForMs = Date.now() - lastWriteAt;
+        if (idleForMs < writerIdleTimeoutMs) return;
+        // Reuse the existing `client_evicted` taxonomy from
+        // `eventBus.ts` so SDK reducers branch on the same frame type
+        // they already handle for queue-overflow eviction; the new
+        // `reason` slot is the differentiator. Write DIRECTLY here
+        // (bypassing `writeWithBackpressure`) because the chain may
+        // already be stuck on a `drain` that will never come — which
+        // is the exact scenario this timer exists to catch. If the
+        // kernel send buffer has room the client sees the frame; if
+        // not, the client gets EPIPE on next read. Either way the
+        // socket is closed in the next two statements, so any drop
+        // is bounded.
+        try {
+          res.write(
+            formatSseFrame({
+              v: 1,
+              type: 'client_evicted',
+              data: {
+                reason: 'writer_idle_timeout',
+                errorKind: 'writer_idle_timeout',
+                idleForMs,
+                timeoutMs: writerIdleTimeoutMs,
+              },
+            }),
+          );
+        } catch {
+          /* socket already destroyed; nothing to send. */
+        }
+        writeStderrLine(
+          `qwen serve: evicting SSE client (session ${sessionId}) — ` +
+            `writer idle for ${idleForMs}ms > ${writerIdleTimeoutMs}ms timeout`,
+        );
+        cleanup();
+        if (!res.writableEnded) res.end();
+      }, checkIntervalMs);
+      idleTimer.unref();
+    }
     req.on('close', cleanup);
     // Swallow socket-level write errors. When the underlying TCP connection
     // dies (RST, mid-flight kill -9), the next `res.write` throws EPIPE.

@@ -10,7 +10,11 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import request from 'supertest';
-import { createServeApp } from './server.js';
+import {
+  createServeApp,
+  PromptDeadlineExceededError,
+  resolvePromptDeadlineMs,
+} from './server.js';
 import { runQwenServe, type RunHandle } from './runQwenServe.js';
 import {
   CONDITIONAL_SERVE_FEATURES,
@@ -143,11 +147,18 @@ const EXPECTED_STAGE1_FEATURES = [
 // truth ORDER puts `require_auth` between PR 11 (`session_metadata`)
 // and PR 21 (`auth_device_flow`); reflect that here so the assertion
 // matches the real ordering.
+//
+// Issue #4514 T2.9. `prompt_absolute_deadline` and `writer_idle_timeout`
+// are also conditional (advertised only when the matching flag /
+// env var is set) and registered AFTER `auth_device_flow` to keep
+// the conditional tail grouped at the end of the registry.
 const EXPECTED_REGISTERED_FEATURES = [
   // Same order as `SERVE_CAPABILITY_REGISTRY` declaration:
   ...EXPECTED_STAGE1_FEATURES.filter((f) => f !== 'auth_device_flow'),
   'require_auth',
   'auth_device_flow',
+  'prompt_absolute_deadline',
+  'writer_idle_timeout',
 ] as const;
 
 interface FakeBridgeOpts {
@@ -795,6 +806,39 @@ describe('createServeApp', () => {
           expect(predicate({})).toBe(false);
           expect(
             getAdvertisedServeFeatures(undefined, { requireAuth: true }),
+          ).toContain(feature);
+          expect(getAdvertisedServeFeatures(undefined, {})).not.toContain(
+            feature,
+          );
+          continue;
+        }
+        // Issue #4514 T2.9: numeric (not boolean) toggle — the predicate
+        // gates on a positive integer ms value (matches the boot-time
+        // validation in `runQwenServe`). Synthesize accepting + rejecting
+        // toggles so a future predicate refactor that conflates "set" with
+        // "any truthy value" (e.g. `!= null`) fails here.
+        if (feature === 'prompt_absolute_deadline') {
+          expect(predicate({ promptDeadlineMs: 5_000 })).toBe(true);
+          expect(predicate({ promptDeadlineMs: 0 })).toBe(false);
+          expect(predicate({})).toBe(false);
+          expect(
+            getAdvertisedServeFeatures(undefined, {
+              promptDeadlineMs: 5_000,
+            }),
+          ).toContain(feature);
+          expect(getAdvertisedServeFeatures(undefined, {})).not.toContain(
+            feature,
+          );
+          continue;
+        }
+        if (feature === 'writer_idle_timeout') {
+          expect(predicate({ writerIdleTimeoutMs: 60_000 })).toBe(true);
+          expect(predicate({ writerIdleTimeoutMs: 0 })).toBe(false);
+          expect(predicate({})).toBe(false);
+          expect(
+            getAdvertisedServeFeatures(undefined, {
+              writerIdleTimeoutMs: 60_000,
+            }),
           ).toContain(feature);
           expect(getAdvertisedServeFeatures(undefined, {})).not.toContain(
             feature,
@@ -5313,5 +5357,406 @@ describe('auth device-flow routes', () => {
     expect(identified.status).toBe(200);
     expect(identified.body).not.toHaveProperty('userCode');
     expect(identified.body).not.toHaveProperty('verificationUri');
+  });
+});
+
+// ===========================================================================
+// Issue #4514 T2.9: prompt absolute deadline + SSE writer idle timeout
+// ===========================================================================
+
+describe('T2.9 prompt absolute deadline (issue #4514)', () => {
+  describe('resolvePromptDeadlineMs', () => {
+    it('returns undefined when the server flag is unset', () => {
+      // Default off — preserves the legacy "client disconnect is the
+      // only auto-cancel" behavior bit-for-bit. A request body
+      // `deadlineMs` is ignored without the server opting in (we don't
+      // want a client to be able to force a deadline on an operator
+      // who hasn't asked for one).
+      expect(resolvePromptDeadlineMs(undefined, undefined)).toBeUndefined();
+      expect(resolvePromptDeadlineMs(undefined, 1_000)).toBeUndefined();
+      expect(resolvePromptDeadlineMs(0, 1_000)).toBeUndefined();
+    });
+
+    it('uses the server flag when no request override is present', () => {
+      expect(resolvePromptDeadlineMs(5_000, undefined)).toBe(5_000);
+    });
+
+    it('caps the request override at the server flag (request can shorten)', () => {
+      // Operator is the upper bound: request can lower the deadline
+      // but never raise it.
+      expect(resolvePromptDeadlineMs(5_000, 1_000)).toBe(1_000);
+    });
+
+    it('rejects request overrides that exceed the server flag', () => {
+      // The cap is `Math.min`, so an over-bound request never widens
+      // the effective deadline. This is the test that locks down the
+      // "cannot extend" contract called out in the issue.
+      expect(resolvePromptDeadlineMs(5_000, 10_000)).toBe(5_000);
+    });
+
+    it('ignores invalid request overrides without dropping the server cap', () => {
+      // Malformed request override should be caught at the route layer
+      // (returns 400), but defense-in-depth: the resolver still falls
+      // back to the server value rather than silently disabling.
+      expect(resolvePromptDeadlineMs(5_000, 0)).toBe(5_000);
+      expect(resolvePromptDeadlineMs(5_000, -100)).toBe(5_000);
+      expect(resolvePromptDeadlineMs(5_000, Number.NaN)).toBe(5_000);
+    });
+  });
+
+  describe('POST /session/:id/prompt', () => {
+    it('rejects an invalid `deadlineMs` body field with 400', async () => {
+      // Symmetric with the `prompt` validator: malformed inputs fail
+      // loudly so the client doesn't silently lose their deadline
+      // request.
+      const bridge = fakeBridge({
+        promptImpl: () => {
+          throw new Error('bridge must not be touched');
+        },
+      });
+      const app = createServeApp(baseOpts, undefined, { bridge });
+      const res = await request(app)
+        .post('/session/session-A/prompt')
+        .set('Host', `127.0.0.1:${baseOpts.port}`)
+        .send({
+          prompt: [{ type: 'text', text: 'hi' }],
+          deadlineMs: -5,
+        });
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('invalid_deadline_ms');
+      expect(bridge.promptCalls).toHaveLength(0);
+    });
+
+    it('fires the server-side deadline and returns 504 with errorKind', async () => {
+      // 50ms server deadline + a prompt that resolves only on abort:
+      // the deadline timer must abort the AbortController, the catch
+      // block must detect the typed reason, and the response must
+      // carry the structured `errorKind: 'prompt_deadline_exceeded'`
+      // (not a generic 500 / silent close).
+      const bridge = fakeBridge({
+        promptImpl: (_sid, _req, signal) =>
+          new Promise((resolve) => {
+            const onAbort = () => resolve({ stopReason: 'cancelled' });
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
+          }),
+      });
+      const app = createServeApp(
+        { ...baseOpts, promptDeadlineMs: 50 },
+        undefined,
+        { bridge },
+      );
+      const res = await request(app)
+        .post('/session/session-A/prompt')
+        .set('Host', `127.0.0.1:${baseOpts.port}`)
+        .send({ prompt: [{ type: 'text', text: 'slow' }] });
+      expect(res.status).toBe(504);
+      expect(res.body).toMatchObject({
+        code: 'prompt_deadline_exceeded',
+        errorKind: 'prompt_deadline_exceeded',
+        deadlineMs: 50,
+      });
+      // The bridge MUST have received an aborted signal so the agent
+      // can wind down its FIFO slot — otherwise a buggy agent keeps
+      // the per-session lane blocked forever even though the HTTP
+      // client got its 504.
+      expect(bridge.promptCalls).toHaveLength(1);
+      expect(bridge.promptCalls[0]?.signal?.aborted).toBe(true);
+      expect(bridge.promptCalls[0]?.signal?.reason).toBeInstanceOf(
+        PromptDeadlineExceededError,
+      );
+    });
+
+    it('caps a per-prompt `deadlineMs` override at the server flag', async () => {
+      // Server flag 50ms, request asks for 5000ms — the effective
+      // deadline must be the smaller 50ms. The way we observe it is
+      // the same 504-with-deadlineMs:50 response: if the cap was
+      // incorrectly the request's 5000ms, the test would time out
+      // long before completing.
+      const bridge = fakeBridge({
+        promptImpl: (_sid, _req, signal) =>
+          new Promise((resolve) => {
+            const onAbort = () => resolve({ stopReason: 'cancelled' });
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
+          }),
+      });
+      const app = createServeApp(
+        { ...baseOpts, promptDeadlineMs: 50 },
+        undefined,
+        { bridge },
+      );
+      const res = await request(app)
+        .post('/session/session-A/prompt')
+        .set('Host', `127.0.0.1:${baseOpts.port}`)
+        .send({
+          prompt: [{ type: 'text', text: 'slow' }],
+          deadlineMs: 5_000,
+        });
+      expect(res.status).toBe(504);
+      expect(res.body.deadlineMs).toBe(50);
+    });
+
+    it('uses the per-prompt override when shorter than the server flag', async () => {
+      // Server flag 10s, request 30ms — request wins as the tighter
+      // bound. Same observability path as above; if the cap was the
+      // server's 10s the test would hang past its own short timeout.
+      const bridge = fakeBridge({
+        promptImpl: (_sid, _req, signal) =>
+          new Promise((resolve) => {
+            const onAbort = () => resolve({ stopReason: 'cancelled' });
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
+          }),
+      });
+      const app = createServeApp(
+        { ...baseOpts, promptDeadlineMs: 10_000 },
+        undefined,
+        { bridge },
+      );
+      const res = await request(app)
+        .post('/session/session-A/prompt')
+        .set('Host', `127.0.0.1:${baseOpts.port}`)
+        .send({
+          prompt: [{ type: 'text', text: 'slow' }],
+          deadlineMs: 30,
+        });
+      expect(res.status).toBe(504);
+      expect(res.body.deadlineMs).toBe(30);
+    });
+
+    it('does not interfere with normal prompt completion when the flag is unset', async () => {
+      // The deadline path must be 100% off by default. A 200 OK with
+      // the bridge's stopReason is the bit-for-bit pre-PR contract.
+      const bridge = fakeBridge({
+        promptImpl: async () => ({ stopReason: 'end_turn' }),
+      });
+      const app = createServeApp(baseOpts, undefined, { bridge });
+      const res = await request(app)
+        .post('/session/session-A/prompt')
+        .set('Host', `127.0.0.1:${baseOpts.port}`)
+        .send({ prompt: [{ type: 'text', text: 'hi' }] });
+      expect(res.status).toBe(200);
+      expect(res.body.stopReason).toBe('end_turn');
+    });
+
+    it('does not fire the deadline when the prompt resolves promptly', async () => {
+      // 5s deadline + an immediate resolve: the timer must not fire
+      // and must not corrupt the 200 response. Guards against a
+      // future regression where the timer races the response.
+      const bridge = fakeBridge({
+        promptImpl: async () => ({ stopReason: 'end_turn' }),
+      });
+      const app = createServeApp(
+        { ...baseOpts, promptDeadlineMs: 5_000 },
+        undefined,
+        { bridge },
+      );
+      const res = await request(app)
+        .post('/session/session-A/prompt')
+        .set('Host', `127.0.0.1:${baseOpts.port}`)
+        .send({ prompt: [{ type: 'text', text: 'hi' }] });
+      expect(res.status).toBe(200);
+      expect(res.body.stopReason).toBe('end_turn');
+    });
+  });
+
+  describe('GET /capabilities', () => {
+    it('omits `prompt_absolute_deadline` by default', async () => {
+      const app = createServeApp(baseOpts);
+      const res = await request(app)
+        .get('/capabilities')
+        .set('Host', `127.0.0.1:${baseOpts.port}`);
+      expect(res.status).toBe(200);
+      expect(res.body.features).not.toContain('prompt_absolute_deadline');
+    });
+
+    it('advertises `prompt_absolute_deadline` when the flag is set', async () => {
+      const app = createServeApp({ ...baseOpts, promptDeadlineMs: 5_000 });
+      const res = await request(app)
+        .get('/capabilities')
+        .set('Host', `127.0.0.1:${baseOpts.port}`);
+      expect(res.status).toBe(200);
+      expect(res.body.features).toContain('prompt_absolute_deadline');
+    });
+
+    it('omits `writer_idle_timeout` by default', async () => {
+      const app = createServeApp(baseOpts);
+      const res = await request(app)
+        .get('/capabilities')
+        .set('Host', `127.0.0.1:${baseOpts.port}`);
+      expect(res.status).toBe(200);
+      expect(res.body.features).not.toContain('writer_idle_timeout');
+    });
+
+    it('advertises `writer_idle_timeout` when the flag is set', async () => {
+      const app = createServeApp({
+        ...baseOpts,
+        writerIdleTimeoutMs: 60_000,
+      });
+      const res = await request(app)
+        .get('/capabilities')
+        .set('Host', `127.0.0.1:${baseOpts.port}`);
+      expect(res.status).toBe(200);
+      expect(res.body.features).toContain('writer_idle_timeout');
+    });
+  });
+});
+
+describe('T2.9 SSE writer idle timeout (issue #4514)', () => {
+  let handle: RunHandle | undefined;
+  afterEach(async () => {
+    if (handle) {
+      await handle.close();
+      handle = undefined;
+    }
+  });
+
+  it('evicts an idle SSE writer with a terminal client_evicted frame', async () => {
+    // Bridge yields nothing, ever — simulating an idle stream where
+    // the only writes the timer would observe are the SSE handshake
+    // (`retry: 3000`) and (eventually) the 15s heartbeat. With a
+    // 200ms idle deadline the timer must fire well before the
+    // heartbeat refreshes `lastWriteAt`. Expected terminal frame:
+    // `client_evicted` with the new `reason: 'writer_idle_timeout'`.
+    const bridge = fakeBridge({
+      // eslint-disable-next-line require-yield
+      async *subscribeImpl(_sessionId, _opts) {
+        // Park forever; the test triggers eviction via the timer.
+        // No yield: the test asserts that the daemon's idle-timeout
+        // path fires even when the bridge produces zero frames.
+        await new Promise(() => {});
+      },
+    });
+    handle = await runQwenServe(
+      {
+        hostname: '127.0.0.1',
+        port: 0,
+        mode: 'http-bridge',
+        writerIdleTimeoutMs: 200,
+      },
+      { bridge },
+    );
+    const port = (handle.server.address() as { port: number }).port;
+
+    const res = await fetch(`http://127.0.0.1:${port}/session/sess-A/events`);
+    expect(res.status).toBe(200);
+
+    // Read until we see the eviction frame OR the stream closes. The
+    // 1500ms budget is well below the 15s heartbeat so a regression
+    // that disables the idle timer would still fail loudly here.
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let evictedData: unknown;
+    const deadline = Date.now() + 1_500;
+    while (Date.now() < deadline) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        if (!raw || raw.startsWith(':') || raw.startsWith('retry:')) continue;
+        // Parse the frame; look for event: client_evicted.
+        let eventName = '';
+        let dataLine = '';
+        for (const line of raw.split('\n')) {
+          if (line.startsWith('event: ')) eventName = line.slice(7);
+          else if (line.startsWith('data: ')) dataLine = line.slice(6);
+        }
+        if (eventName === 'client_evicted') {
+          evictedData = JSON.parse(dataLine);
+          break;
+        }
+      }
+      if (evictedData !== undefined) break;
+    }
+    await reader.cancel().catch(() => undefined);
+
+    expect(evictedData).toBeDefined();
+    expect(evictedData).toMatchObject({
+      v: 1,
+      type: 'client_evicted',
+      data: {
+        reason: 'writer_idle_timeout',
+        errorKind: 'writer_idle_timeout',
+        timeoutMs: 200,
+      },
+    });
+  });
+
+  it('does not evict when the writer idle timeout is unset (legacy contract)', async () => {
+    // Without `writerIdleTimeoutMs`, the existing 15s-heartbeat-only
+    // behavior must be preserved bit-for-bit. We open a stream, read
+    // a real event, then wait ~600ms — no client_evicted frame may
+    // appear in that window.
+    const bridge = fakeBridge({
+      async *subscribeImpl(_sessionId, _opts) {
+        yield { id: 1, v: 1, type: 'session_update', data: { ok: true } };
+        await new Promise(() => {});
+      },
+    });
+    handle = await runQwenServe(
+      { hostname: '127.0.0.1', port: 0, mode: 'http-bridge' },
+      { bridge },
+    );
+    const port = (handle.server.address() as { port: number }).port;
+
+    const res = await fetch(`http://127.0.0.1:${port}/session/sess-A/events`);
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let sawFirstEvent = false;
+    let sawEviction = false;
+    const deadline = Date.now() + 600;
+    while (Date.now() < deadline) {
+      const readPromise = reader.read();
+      const wakeup = new Promise<{ value: undefined; done: false }>((r) => {
+        setTimeout(
+          () => r({ value: undefined, done: false }),
+          deadline - Date.now() + 10,
+        );
+      });
+      const { value, done } = (await Promise.race([readPromise, wakeup])) as {
+        value: Uint8Array | undefined;
+        done: boolean;
+      };
+      if (done) break;
+      if (value === undefined) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        if (!raw || raw.startsWith(':') || raw.startsWith('retry:')) continue;
+        let eventName = '';
+        for (const line of raw.split('\n')) {
+          if (line.startsWith('event: ')) eventName = line.slice(7);
+        }
+        if (eventName === 'session_update') sawFirstEvent = true;
+        if (eventName === 'client_evicted') sawEviction = true;
+      }
+    }
+    await reader.cancel().catch(() => undefined);
+
+    expect(sawFirstEvent).toBe(true);
+    expect(sawEviction).toBe(false);
+  });
+});
+
+describe('T2.9 serve-side errorKind taxonomy (issue #4514)', () => {
+  it('publishes the new error kinds in SERVE_ERROR_KINDS', async () => {
+    // Lock the serve-side taxonomy contains both T2.9 kinds. The
+    // mirrored SDK assertion lives in
+    // `packages/sdk-typescript/test/unit/daemon-public-surface.test.ts`
+    // (different package, no cross-package import). Together they
+    // guarantee a PR adding a kind on one side without the other
+    // fails CI.
+    const { SERVE_ERROR_KINDS } = await import('@qwen-code/acp-bridge/status');
+    expect(SERVE_ERROR_KINDS).toContain('prompt_deadline_exceeded');
+    expect(SERVE_ERROR_KINDS).toContain('writer_idle_timeout');
   });
 });

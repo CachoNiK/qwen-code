@@ -180,6 +180,24 @@ export const SERVE_CAPABILITY_REGISTRY = {
   // status route (extension data on `/capabilities` would inflate the
   // descriptor shape; we keep the registry uniform).
   auth_device_flow: { since: 'v1' },
+  // Issue #4514 T2.9. Daemon enforces an absolute wallclock deadline
+  // on each `POST /session/:id/prompt`. Advertised CONDITIONALLY —
+  // only when `--prompt-deadline-ms` (or the env equivalent) is set —
+  // because the tag's presence is the contract: "this daemon WILL 504
+  // a prompt that runs past the cap." Off-by-default deployments
+  // omit the tag so SDK consumers can branch on it before opting
+  // their request body into the per-prompt `deadlineMs` override
+  // (which is silently ignored on daemons without this tag).
+  prompt_absolute_deadline: { since: 'v1' },
+  // Issue #4514 T2.9. Daemon enforces a per-SSE-connection idle
+  // deadline based on last-successful-flush tracking. Advertised
+  // CONDITIONALLY — only when `--writer-idle-timeout-ms` (or the env
+  // equivalent) is set. Presence of the tag means: "this daemon WILL
+  // emit a terminal `client_evicted{reason:'writer_idle_timeout'}`
+  // frame before tearing the stream down when a writer stalls."
+  // Off-by-default deployments omit the tag so SDK consumers can keep
+  // their existing 'stream ended unexpectedly' code path unchanged.
+  writer_idle_timeout: { since: 'v1' },
 } as const satisfies Record<string, ServeCapabilityDescriptor>;
 
 export type ServeFeature = keyof typeof SERVE_CAPABILITY_REGISTRY;
@@ -190,9 +208,16 @@ export type ServeFeature = keyof typeof SERVE_CAPABILITY_REGISTRY;
  * `requireAuth` controls whether the conditional `require_auth` tag is
  * advertised. Other Wave 4 follow-ups can extend this object as more
  * deployment-shape capability tags appear (e.g. `redact_errors`).
+ *
+ * `promptDeadlineMs` / `writerIdleTimeoutMs` (issue #4514 T2.9) gate
+ * the matching tags. Numeric (not boolean) so the same value can also
+ * inform future capability descriptor extensions (e.g. surfacing the
+ * actual configured ms on the envelope) without a second toggle.
  */
 export interface AdvertiseFeatureToggles {
   requireAuth?: boolean;
+  promptDeadlineMs?: number;
+  writerIdleTimeoutMs?: number;
 }
 
 /**
@@ -232,6 +257,22 @@ export const CONDITIONAL_SERVE_FEATURES: ReadonlyMap<
   (toggles: AdvertiseFeatureToggles) => boolean
 > = new Map<ServeFeature, (toggles: AdvertiseFeatureToggles) => boolean>([
   ['require_auth', (toggles) => toggles.requireAuth === true],
+  // T2.9: tags are advertised only when the operator has set a positive
+  // deadline. `runQwenServe` validates the numeric range at boot, so
+  // here we just check "configured" (= present + > 0); a hypothetical
+  // future explicit-zero "disabled" sentinel still rejects correctly.
+  [
+    'prompt_absolute_deadline',
+    (toggles) =>
+      typeof toggles.promptDeadlineMs === 'number' &&
+      toggles.promptDeadlineMs > 0,
+  ],
+  [
+    'writer_idle_timeout',
+    (toggles) =>
+      typeof toggles.writerIdleTimeoutMs === 'number' &&
+      toggles.writerIdleTimeoutMs > 0,
+  ],
 ]);
 
 export const SERVE_FEATURES = Object.freeze(

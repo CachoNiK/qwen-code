@@ -46,6 +46,8 @@ interface ServeArgs {
   'http-bridge': boolean;
   'mcp-client-budget'?: number;
   'mcp-budget-mode'?: 'enforce' | 'warn' | 'off';
+  'prompt-deadline-ms'?: number;
+  'writer-idle-timeout-ms'?: number;
 }
 
 export const serveCommand: CommandModule<unknown, ServeArgs> = {
@@ -149,6 +151,34 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
           'refused (`disabledReason: "budget"`, deterministic by mcpServers ' +
           'declaration order). `off`: pure observability. Boot rejects ' +
           '`enforce` without a budget.',
+      })
+      .option('prompt-deadline-ms', {
+        type: 'number',
+        description:
+          'Issue #4514 T2.9. Server-side wallclock cap on a single ' +
+          'POST /session/:id/prompt, in milliseconds. On expiry the ' +
+          'daemon aborts the prompt and responds 504 with ' +
+          'errorKind=prompt_deadline_exceeded. A per-prompt request ' +
+          'body `deadlineMs` field can shorten the effective deadline ' +
+          'below this cap but never extend it. Falls back to the ' +
+          'QWEN_SERVE_PROMPT_DEADLINE_MS env var when omitted. ' +
+          'Defaults to unset (= unlimited; preserves the legacy ' +
+          'behavior where only client disconnect cancels a prompt). ' +
+          'Positive integer.',
+      })
+      .option('writer-idle-timeout-ms', {
+        type: 'number',
+        description:
+          'Issue #4514 T2.9. Per-SSE-connection idle deadline in ' +
+          'milliseconds. When no write has successfully flushed for ' +
+          'this long — neither a real event nor the 15s heartbeat — ' +
+          'the daemon emits a terminal client_evicted frame with ' +
+          'reason=writer_idle_timeout and closes the stream. ' +
+          'Operator-meaningful values are well above the 15s heartbeat ' +
+          'interval; smaller values are no-ops because the next ' +
+          'heartbeat refreshes the timer. Falls back to the ' +
+          'QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS env var when omitted. ' +
+          'Defaults to unset (= unlimited). Positive integer.',
       }) as unknown as Argv<ServeArgs>,
   handler: async (argv) => {
     if (!argv['http-bridge']) {
@@ -255,6 +285,15 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
         requireAuth: argv['require-auth'],
         mcpClientBudget,
         mcpBudgetMode: resolvedMcpMode,
+        // T2.9: env fallback is resolved inside `runQwenServe` so embedded
+        // callers (tests, future SDK harness) hit the same precedence rules
+        // without duplicating the parse.
+        ...(argv['prompt-deadline-ms'] !== undefined
+          ? { promptDeadlineMs: argv['prompt-deadline-ms'] }
+          : {}),
+        ...(argv['writer-idle-timeout-ms'] !== undefined
+          ? { writerIdleTimeoutMs: argv['writer-idle-timeout-ms'] }
+          : {}),
       });
     } catch (err) {
       writeStderrLine(

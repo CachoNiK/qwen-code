@@ -26,7 +26,33 @@ import {
 } from './fs/index.js';
 
 const QWEN_SERVER_TOKEN_ENV = 'QWEN_SERVER_TOKEN';
+const QWEN_SERVE_PROMPT_DEADLINE_MS_ENV = 'QWEN_SERVE_PROMPT_DEADLINE_MS';
+const QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS_ENV =
+  'QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS';
 const SHUTDOWN_FORCE_CLOSE_MS = 5_000;
+
+/**
+ * Issue #4514 T2.9. Resolve a positive-integer millisecond value from
+ * an env var. Returns `undefined` when the var is absent (caller falls
+ * back to the CLI option / `ServeOptions` field), throws when the var
+ * is present but malformed so a typo fails the boot loudly instead of
+ * silently disabling the deadline.
+ */
+function parseDeadlineEnv(
+  envName: string,
+  raw: string | undefined,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `Invalid ${envName}="${raw}": must be a positive integer (milliseconds).`,
+    );
+  }
+  return parsed;
+}
 
 /**
  * Wrap raw IPv6 literals in brackets so the printed URL is a valid RFC 3986
@@ -154,7 +180,28 @@ export async function runQwenServe(
     typeof rawToken === 'string' && rawToken.trim().length > 0
       ? rawToken.trim()
       : undefined;
-  const opts: ServeOptions = { ...optsIn, token };
+  // T2.9: env-var fallback for the deadline options. Explicit option
+  // beats the env beats unset (= unlimited). `parseDeadlineEnv` throws
+  // on malformed values so an `export QWEN_SERVE_PROMPT_DEADLINE_MS=abc`
+  // typo fails boot loudly instead of silently disabling the cap.
+  const promptDeadlineMs =
+    optsIn.promptDeadlineMs ??
+    parseDeadlineEnv(
+      QWEN_SERVE_PROMPT_DEADLINE_MS_ENV,
+      process.env[QWEN_SERVE_PROMPT_DEADLINE_MS_ENV],
+    );
+  const writerIdleTimeoutMs =
+    optsIn.writerIdleTimeoutMs ??
+    parseDeadlineEnv(
+      QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS_ENV,
+      process.env[QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS_ENV],
+    );
+  const opts: ServeOptions = {
+    ...optsIn,
+    token,
+    ...(promptDeadlineMs !== undefined ? { promptDeadlineMs } : {}),
+    ...(writerIdleTimeoutMs !== undefined ? { writerIdleTimeoutMs } : {}),
+  };
 
   // BU-sh: catch the `--hostname localhost:4170` / `127.0.0.1:4170`
   // typo BEFORE the loopback / token check so the operator sees a
@@ -290,6 +337,33 @@ export async function runQwenServe(
       'mcpBudgetMode="enforce" requires a positive mcpClientBudget. ' +
         'Pass mcpClientBudget=N, or set mcpBudgetMode to "warn" or "off".',
     );
+  }
+  // T2.9: validate the deadline options on the explicit option path.
+  // The env path is already validated inside `parseDeadlineEnv`. Boot-
+  // loud so an embedded caller passing `{ promptDeadlineMs: -5 }`
+  // doesn't end up with a daemon that silently fails to enforce the
+  // cap, leaving the operator believing the timeout is active.
+  if (opts.promptDeadlineMs !== undefined) {
+    if (
+      !Number.isFinite(opts.promptDeadlineMs) ||
+      !Number.isInteger(opts.promptDeadlineMs) ||
+      opts.promptDeadlineMs <= 0
+    ) {
+      throw new TypeError(
+        `Invalid promptDeadlineMs: ${opts.promptDeadlineMs}. Must be a positive integer (milliseconds).`,
+      );
+    }
+  }
+  if (opts.writerIdleTimeoutMs !== undefined) {
+    if (
+      !Number.isFinite(opts.writerIdleTimeoutMs) ||
+      !Number.isInteger(opts.writerIdleTimeoutMs) ||
+      opts.writerIdleTimeoutMs <= 0
+    ) {
+      throw new TypeError(
+        `Invalid writerIdleTimeoutMs: ${opts.writerIdleTimeoutMs}. Must be a positive integer (milliseconds).`,
+      );
+    }
   }
   // Per-handle env overrides: `undefined` value means "scrub this
   // var from the child env" — important when a different daemon
