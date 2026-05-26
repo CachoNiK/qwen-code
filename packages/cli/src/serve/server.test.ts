@@ -747,6 +747,22 @@ function fakeBridge(opts: FakeBridgeOpts = {}): FakeBridge {
   };
 }
 
+/**
+ * `promptImpl` that parks until the abort signal fires, then resolves
+ * with `{ stopReason: 'cancelled' }` — mimicking a well-behaved agent
+ * that honors abort instead of throwing AbortError. Used by tests that
+ * exercise route-side timeout / cancellation paths without needing a
+ * real ACP child.
+ */
+function abortableBridgePromptImpl(): FakeBridgeOpts['promptImpl'] {
+  return (_sid, _req, signal) =>
+    new Promise((resolve) => {
+      const onAbort = () => resolve({ stopReason: 'cancelled' });
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
 describe('createServeApp', () => {
   describe('serve capability registry', () => {
     it('returns a fresh ordered registered feature list', () => {
@@ -5433,14 +5449,7 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // block must detect the typed reason, and the response must
       // carry the structured `errorKind: 'prompt_deadline_exceeded'`
       // (not a generic 500 / silent close).
-      const bridge = fakeBridge({
-        promptImpl: (_sid, _req, signal) =>
-          new Promise((resolve) => {
-            const onAbort = () => resolve({ stopReason: 'cancelled' });
-            if (signal?.aborted) onAbort();
-            else signal?.addEventListener('abort', onAbort, { once: true });
-          }),
-      });
+      const bridge = fakeBridge({ promptImpl: abortableBridgePromptImpl() });
       const app = createServeApp(
         { ...baseOpts, promptDeadlineMs: 50 },
         undefined,
@@ -5473,14 +5482,7 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // the same 504-with-deadlineMs:50 response: if the cap was
       // incorrectly the request's 5000ms, the test would time out
       // long before completing.
-      const bridge = fakeBridge({
-        promptImpl: (_sid, _req, signal) =>
-          new Promise((resolve) => {
-            const onAbort = () => resolve({ stopReason: 'cancelled' });
-            if (signal?.aborted) onAbort();
-            else signal?.addEventListener('abort', onAbort, { once: true });
-          }),
-      });
+      const bridge = fakeBridge({ promptImpl: abortableBridgePromptImpl() });
       const app = createServeApp(
         { ...baseOpts, promptDeadlineMs: 50 },
         undefined,
@@ -5501,14 +5503,7 @@ describe('T2.9 prompt absolute deadline (issue #4514)', () => {
       // Server flag 10s, request 30ms — request wins as the tighter
       // bound. Same observability path as above; if the cap was the
       // server's 10s the test would hang past its own short timeout.
-      const bridge = fakeBridge({
-        promptImpl: (_sid, _req, signal) =>
-          new Promise((resolve) => {
-            const onAbort = () => resolve({ stopReason: 'cancelled' });
-            if (signal?.aborted) onAbort();
-            else signal?.addEventListener('abort', onAbort, { once: true });
-          }),
-      });
+      const bridge = fakeBridge({ promptImpl: abortableBridgePromptImpl() });
       const app = createServeApp(
         { ...baseOpts, promptDeadlineMs: 10_000 },
         undefined,

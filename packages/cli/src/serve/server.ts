@@ -1299,13 +1299,11 @@ export function createServeApp(
         abort.signal,
         clientId !== undefined ? { clientId } : undefined,
       );
-      // T2.9: even on a "successful" bridge resolution we may owe the
-      // client a 504. A well-behaved agent that honors abort returns
-      // `{ stopReason: 'cancelled' }` without throwing AbortError; the
-      // catch block below then never runs and the client would
-      // otherwise see a misleading 200. Check the abort reason on the
-      // success path too so the typed `errorKind` response is
-      // deterministic regardless of agent behavior.
+      // T2.9: a well-behaved agent that honored the deadline-fired
+      // abort resolves with `{ stopReason: 'cancelled' }` instead of
+      // throwing AbortError — the catch path below misses those, so
+      // check on the success path too. See helper JSDoc for full
+      // rationale.
       if (sendDeadlineResponseIfFired(abort, res)) return;
       res.status(200).json(result);
     } catch (err) {
@@ -1330,9 +1328,6 @@ export function createServeApp(
         err.name === 'AbortError' &&
         abort.signal.aborted
       ) {
-        // T2.9: if the abort fired because the deadline expired (vs
-        // the client disconnecting), emit a typed 504 so callers can
-        // branch on `errorKind: 'prompt_deadline_exceeded'`.
         sendDeadlineResponseIfFired(abort, res);
         return;
       }
@@ -1858,7 +1853,13 @@ export function createServeApp(
     // this stamp, so the timer fires and forces cleanup. Initialized
     // to "now" because cleanup runs only after the FIRST stall, and
     // the SSE handshake itself counts as activity.
-    let lastWriteAt = Date.now();
+    //
+    // Gated on `trackWriterIdle` so the default (flag unset) avoids
+    // a per-chunk `Date.now()` on a chatty stream — SSE writers can
+    // be in the hundreds-to-thousands of frames per session.
+    const trackWriterIdle =
+      opts.writerIdleTimeoutMs !== undefined && opts.writerIdleTimeoutMs > 0;
+    let lastWriteAt = trackWriterIdle ? Date.now() : 0;
     const doWrite = (chunk: string): Promise<void> =>
       new Promise((resolve, reject) => {
         if (res.writableEnded) {
@@ -1881,14 +1882,14 @@ export function createServeApp(
           return;
         }
         if (ok) {
-          lastWriteAt = Date.now();
+          if (trackWriterIdle) lastWriteAt = Date.now();
           resolve();
           return;
         }
         const onDrain = () => {
           res.off('close', onClose);
           res.off('error', onError);
-          lastWriteAt = Date.now();
+          if (trackWriterIdle) lastWriteAt = Date.now();
           resolve();
         };
         const onClose = () => {
@@ -1966,8 +1967,10 @@ export function createServeApp(
     // 1/4 the budget (bounded by [250ms, 5s]) so tests using short
     // budgets still detect promptly, while long production budgets
     // stay cheap (one wakeup per ~1-25s).
-    const writerIdleTimeoutMs = opts.writerIdleTimeoutMs;
-    if (writerIdleTimeoutMs !== undefined && writerIdleTimeoutMs > 0) {
+    if (trackWriterIdle) {
+      // Narrowed by `trackWriterIdle`; the const assertion keeps
+      // TypeScript happy inside the closure without re-reading opts.
+      const writerIdleTimeoutMs = opts.writerIdleTimeoutMs as number;
       const checkIntervalMs = Math.max(
         250,
         Math.min(5_000, Math.floor(writerIdleTimeoutMs / 4)),

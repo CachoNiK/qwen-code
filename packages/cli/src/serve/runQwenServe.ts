@@ -31,6 +31,10 @@ const QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS_ENV =
   'QWEN_SERVE_WRITER_IDLE_TIMEOUT_MS';
 const SHUTDOWN_FORCE_CLOSE_MS = 5_000;
 
+function isPositiveIntegerMs(value: number): boolean {
+  return Number.isFinite(value) && Number.isInteger(value) && value > 0;
+}
+
 /**
  * Issue #4514 T2.9. Resolve a positive-integer millisecond value from
  * an env var. Returns `undefined` when the var is absent (caller falls
@@ -46,7 +50,7 @@ function parseDeadlineEnv(
   const trimmed = raw.trim();
   if (trimmed.length === 0) return undefined;
   const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed <= 0) {
+  if (!isPositiveIntegerMs(parsed)) {
     throw new Error(
       `Invalid ${envName}="${raw}": must be a positive integer (milliseconds).`,
     );
@@ -343,27 +347,21 @@ export async function runQwenServe(
   // loud so an embedded caller passing `{ promptDeadlineMs: -5 }`
   // doesn't end up with a daemon that silently fails to enforce the
   // cap, leaving the operator believing the timeout is active.
-  if (opts.promptDeadlineMs !== undefined) {
-    if (
-      !Number.isFinite(opts.promptDeadlineMs) ||
-      !Number.isInteger(opts.promptDeadlineMs) ||
-      opts.promptDeadlineMs <= 0
-    ) {
-      throw new TypeError(
-        `Invalid promptDeadlineMs: ${opts.promptDeadlineMs}. Must be a positive integer (milliseconds).`,
-      );
-    }
+  if (
+    opts.promptDeadlineMs !== undefined &&
+    !isPositiveIntegerMs(opts.promptDeadlineMs)
+  ) {
+    throw new TypeError(
+      `Invalid promptDeadlineMs: ${opts.promptDeadlineMs}. Must be a positive integer (milliseconds).`,
+    );
   }
-  if (opts.writerIdleTimeoutMs !== undefined) {
-    if (
-      !Number.isFinite(opts.writerIdleTimeoutMs) ||
-      !Number.isInteger(opts.writerIdleTimeoutMs) ||
-      opts.writerIdleTimeoutMs <= 0
-    ) {
-      throw new TypeError(
-        `Invalid writerIdleTimeoutMs: ${opts.writerIdleTimeoutMs}. Must be a positive integer (milliseconds).`,
-      );
-    }
+  if (
+    opts.writerIdleTimeoutMs !== undefined &&
+    !isPositiveIntegerMs(opts.writerIdleTimeoutMs)
+  ) {
+    throw new TypeError(
+      `Invalid writerIdleTimeoutMs: ${opts.writerIdleTimeoutMs}. Must be a positive integer (milliseconds).`,
+    );
   }
   // Per-handle env overrides: `undefined` value means "scrub this
   // var from the child env" — important when a different daemon

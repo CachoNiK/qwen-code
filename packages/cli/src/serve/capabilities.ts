@@ -257,10 +257,9 @@ export const CONDITIONAL_SERVE_FEATURES: ReadonlyMap<
   (toggles: AdvertiseFeatureToggles) => boolean
 > = new Map<ServeFeature, (toggles: AdvertiseFeatureToggles) => boolean>([
   ['require_auth', (toggles) => toggles.requireAuth === true],
-  // T2.9: tags are advertised only when the operator has set a positive
-  // deadline. `runQwenServe` validates the numeric range at boot, so
-  // here we just check "configured" (= present + > 0); a hypothetical
-  // future explicit-zero "disabled" sentinel still rejects correctly.
+  // T2.9: tags advertised only when the operator set a positive
+  // deadline. `runQwenServe` rejects malformed values at boot, so
+  // the predicate just gates "configured" (= present + > 0).
   [
     'prompt_absolute_deadline',
     (toggles) =>
